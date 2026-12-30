@@ -31,6 +31,7 @@ static CGImageRef bsocr_resized(CGImageRef image, double factor) {
     return out;
 }
 
+static NSString *bsocr_icon_filter(NSString *line, double conf);
 // One scale. Returns text (possibly empty) or nil on vision error.
 static NSString *bsocr_recognize_single(CGImageRef image, double *avgConf) {
     VNRecognizeTextRequest *request = getenv("BSOCR_COMPLETION")
@@ -52,11 +53,130 @@ static NSString *bsocr_recognize_single(CGImageRef image, double *avgConf) {
     for (VNRecognizedTextObservation *obs in request.results) {
         VNRecognizedText *candidate = [obs topCandidates:1].firstObject;
         if (!candidate) continue;
-        [lines addObject:candidate.string];
+        NSString *keptLine = bsocr_icon_filter(candidate.string,
+                                               candidate.confidence);
+        if (!keptLine) continue;
+        [lines addObject:keptLine];
         confSum += candidate.confidence;
     }
     if (avgConf) *avgConf = request.results.count ? confSum / request.results.count : 0;
     return [lines componentsJoinedByString:@"\n"];
+}
+
+
+/* 图标/装饰字形过滤（2026-12-30 推文样本）：Vision 把转发/点赞/
+   分享/翻译/认证图标读成孤立字形（く/心/♥/G/•••），置信度
+   0.3-0.5，真文字多为 1.0。观测层：低置信短行只保留其中的
+   计数数字（セマ15/C15/包15 -> 15，♥137 -> 137），无数字则
+   丢弃；低置信长行可能是真低清文字，保留。文本层归一化再
+   兜底（置信度偶达 1.0 的图标行）。 */
+static NSString *bsocr_icon_filter(NSString *line, double conf) {
+    NSString *t = [line stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceCharacterSet]];
+    if (conf > 0.5 || t.length == 0 || t.length > 8) return line;
+    NSRegularExpression *digits = [NSRegularExpression
+        regularExpressionWithPattern:@"\\d[\\d,]*\\s*[KkMm万亿]?"
+        options:0 error:nil];
+    NSTextCheckingResult *m = [digits firstMatchInString:t options:0
+        range:NSMakeRange(0, t.length)];
+    if (m && m.range.location > 0 &&
+        m.range.location + m.range.length >= t.length - 1)
+        return [t substringWithRange:m.range];
+    if (!m) return nil; /* 纯图标字形行 */
+    return line;
+}
+
+static BOOL bsocr_is_cjk(unichar c) {
+    return (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF);
+}
+static BOOL bsocr_is_ascii_alnum(unichar c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+           (c >= 'a' && c <= 'z');
+}
+/* 中英数字空格归一（盘古之白）：CJK 与 ASCII 字母/数字之间统一
+   加空格；日期时间单位（年月日时分秒号）与数字之间不加，
+   @handle/URL/16GB 内部不动。 */
+static NSString *bsocr_pangu(NSString *line) {
+    NSMutableString *out = [NSMutableString stringWithCapacity:line.length + 8];
+    NSUInteger n = line.length;
+    for (NSUInteger i = 0; i < n; i++) {
+        unichar c = [line characterAtIndex:i];
+        if (i > 0 && c != ' ') {
+            unichar p = [line characterAtIndex:i - 1];
+            BOOL need = NO;
+            if (bsocr_is_cjk(p) && bsocr_is_ascii_alnum(c) &&
+                !(c >= '0' && c <= '9' &&
+                  [@"年月日时分秒" rangeOfString:
+                      [line substringWithRange:NSMakeRange(i - 1, 1)]].location
+                      != NSNotFound))
+                need = YES;
+            if (bsocr_is_ascii_alnum(p) && bsocr_is_cjk(c) &&
+                !(p >= '0' && p <= '9' &&
+                  [@"年月日时分秒" rangeOfString:
+                      [line substringWithRange:NSMakeRange(i, 1)]].location
+                      != NSNotFound))
+                need = YES;
+            if (need) [out appendString:@" "];
+        }
+        [out appendFormat:@"%C", c];
+    }
+    return out;
+}
+
+
+/* 多倍率投票对齐（2026-12-30）：旧版按行下标投票，某倍率多/少
+   一行图标（く/G）后全行错位，计数 15 被错位票打成 115。
+   改以 1.0 倍率为参考行，其余倍率用 DP 按行相似度对齐后
+   再逐参考行投票；未对齐的插入行（多为图标）丢弃。 */
+static double bsocr_line_sim(NSString *a, NSString *b) {
+    NSUInteger la = a.length, lb = b.length;
+    if (la == 0 || lb == 0) return 0;
+    if ([a isEqualToString:b]) return 1;
+    NSUInteger prev[512], cur[512];
+    if (lb >= 512) return 0;
+    for (NSUInteger j = 0; j <= lb; j++) prev[j] = j;
+    for (NSUInteger i = 1; i <= la; i++) {
+        cur[0] = i;
+        for (NSUInteger j = 1; j <= lb; j++) {
+            NSUInteger cost = [a characterAtIndex:i - 1] ==
+                              [b characterAtIndex:j - 1] ? 0 : 1;
+            cur[j] = MIN(MIN(prev[j] + 1, cur[j - 1] + 1),
+                         prev[j - 1] + cost);
+        }
+        memcpy(prev, cur, (lb + 1) * sizeof(NSUInteger));
+    }
+    return 1.0 - (double)prev[lb] / MAX(la, lb);
+}
+/* 把 vote 行对齐到 ref 行，返回每 ref 行对应的 vote 行或 NSNull */
+static NSArray *bsocr_align_lines(NSArray<NSString *> *ref,
+                                  NSArray<NSString *> *vote) {
+    NSUInteger n = ref.count, m = vote.count;
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:n];
+    for (NSUInteger i = 0; i < n; i++) [out addObject:[NSNull null]];
+    if (n == 0 || m == 0) return out;
+    double *dp = calloc((n + 1) * (m + 1), sizeof(double));
+    for (NSUInteger i = 1; i <= n; i++)
+        for (NSUInteger j = 1; j <= m; j++) {
+            double sim = bsocr_line_sim(ref[i - 1], vote[j - 1]);
+            double match = dp[(i - 1) * (m + 1) + j - 1] +
+                           (sim > 0.4 ? sim : -1);
+            dp[i * (m + 1) + j] = MAX(match,
+                MAX(dp[(i - 1) * (m + 1) + j] - 0.3,
+                    dp[i * (m + 1) + j - 1] - 0.3));
+        }
+    NSUInteger i = n, j = m;
+    while (i > 0 && j > 0) {
+        double sim = bsocr_line_sim(ref[i - 1], vote[j - 1]);
+        double match = dp[(i - 1) * (m + 1) + j - 1] +
+                       (sim > 0.4 ? sim : -1);
+        if (fabs(dp[i * (m + 1) + j] - match) < 1e-9 && sim > 0.4) {
+            out[i - 1] = vote[j - 1]; i--; j--;
+        } else if (dp[i * (m + 1) + j] ==
+                   dp[(i - 1) * (m + 1) + j] - 0.3) i--;
+        else j--;
+    }
+    free(dp);
+    return out;
 }
 
 static NSString *bsocr_normalize(NSString *text) {
@@ -77,12 +197,66 @@ static NSString *bsocr_normalize(NSString *text) {
                           usingBlock:^(NSString *sub, NSRange r, NSRange er, BOOL *stop) {
         [mapped appendString:widthMap[sub] ?: sub];
     }];
+    NSArray<NSString *> *rawLines = [mapped componentsSeparatedByString:@"\n"];
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    NSRegularExpression *trailing =
-        [NSRegularExpression regularExpressionWithPattern:@"\\s+$" options:0 error:nil];
-    for (NSString *line in [mapped componentsSeparatedByString:@"\n"]) {
-        [lines addObject:[trailing stringByReplacingMatchesInString:line options:0
-            range:NSMakeRange(0, line.length) withTemplate:@""]];
+    NSRegularExpression *iconPrefix = [NSRegularExpression
+        regularExpressionWithPattern:
+            @"^(?:[♥♡↻⟳•·…]|心(?=\\s|翻译))\\s*"
+        options:0 error:nil];
+    NSRegularExpression *countIcon = [NSRegularExpression
+        regularExpressionWithPattern:@"^[♥♡↻⟳]\\s*(?=\\d)"
+        options:0 error:nil];
+    NSRegularExpression *multiSpace = [NSRegularExpression
+        regularExpressionWithPattern:@" {2,}" options:0 error:nil];
+    NSRegularExpression *spaceBeforePunct = [NSRegularExpression
+        regularExpressionWithPattern:@" +([，。、；：！？）】」』])"
+        options:0 error:nil];
+    for (NSUInteger li = 0; li < rawLines.count; li++) {
+        NSString *line = [rawLines[li] stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceCharacterSet]];
+        if (line.length == 0) { [lines addObject:@""]; continue; }
+        /* 纯符号行（•••/♥/—）丢弃 */
+        NSCharacterSet *alnum = [NSCharacterSet alphanumericCharacterSet];
+        BOOL hasAlnum = [line rangeOfCharacterFromSet:alnum].location
+            != NSNotFound;
+        BOOL hasCJK = NO;
+        for (NSUInteger i = 0; i < line.length; i++)
+            if (bsocr_is_cjk([line characterAtIndex:i])) { hasCJK = YES; break; }
+        if (!hasAlnum && !hasCJK) continue;
+        /* 孤立单字形行：假名/谚文单字必是图标误读；单拉丁字母
+           行只在计数行之后（分享图标 G）丢弃，不误伤选项字母 */
+        if (line.length == 1) {
+            unichar c = [line characterAtIndex:0];
+            if ((c >= 0x3040 && c <= 0x30FF) ||
+                (c >= 0xAC00 && c <= 0xD7AF)) continue;
+            if (bsocr_is_ascii_alnum(c) && !(c >= '0' && c <= '9') &&
+                li > 0) {
+                NSString *prev = lines.lastObject ?: @"";
+                NSCharacterSet *digits =
+                    [NSCharacterSet decimalDigitCharacterSet];
+                if ([prev rangeOfCharacterFromSet:digits].location
+                        != NSNotFound &&
+                    [prev rangeOfCharacterFromSet:
+                        [NSCharacterSet letterCharacterSet]].location
+                        == NSNotFound)
+                    continue;
+            }
+        }
+        line = [countIcon stringByReplacingMatchesInString:line options:0
+            range:NSMakeRange(0, line.length) withTemplate:@""];
+        line = [iconPrefix stringByReplacingMatchesInString:line options:0
+            range:NSMakeRange(0, line.length) withTemplate:@""];
+        if ([line hasPrefix:@"心 "] || [line hasPrefix:@"心翻译"])
+            line = [line substringFromIndex:1];
+        line = [line stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceCharacterSet]];
+        line = bsocr_pangu(line);
+        line = [multiSpace stringByReplacingMatchesInString:line options:0
+            range:NSMakeRange(0, line.length) withTemplate:@" "];
+        line = [spaceBeforePunct stringByReplacingMatchesInString:line
+            options:0 range:NSMakeRange(0, line.length)
+            withTemplate:@"$1"];
+        [lines addObject:line];
     }
     NSString *joined = [lines componentsJoinedByString:@"\n"];
     NSRegularExpression *blanks =
@@ -187,33 +361,29 @@ int bsocr_recognize(const uint8_t *imageBytes, size_t imageLen,
         if (kept.count == 1) {
             merged = kept[0];
         } else {
-            NSMutableArray<NSArray<NSString *> *> *lineGroups = [NSMutableArray array];
-            NSUInteger maxLines = 0;
-            for (NSString *vote in kept) {
-                NSArray<NSString *> *lines = [vote componentsSeparatedByString:@"\n"];
-                [lineGroups addObject:lines];
-                maxLines = MAX(maxLines, lines.count);
-            }
+            NSArray<NSString *> *refLines =
+                [kept[0] componentsSeparatedByString:@"\n"];
+            NSMutableArray<NSArray *> *aligned = [NSMutableArray array];
+            for (NSString *vote in kept)
+                [aligned addObject:bsocr_align_lines(refLines,
+                    [vote componentsSeparatedByString:@"\n"])];
             NSMutableArray<NSString *> *mergedLines = [NSMutableArray array];
-            for (NSUInteger li = 0; li < maxLines; li++) {
+            for (NSUInteger li = 0; li < refLines.count; li++) {
                 NSMutableDictionary<NSString *, NSNumber *> *tally = [NSMutableDictionary dictionary];
                 NSMutableDictionary<NSString *, NSNumber *> *firstSeen = [NSMutableDictionary dictionary];
                 NSMutableDictionary<NSString *, NSNumber *> *confSum = [NSMutableDictionary dictionary];
-                for (NSUInteger vi = 0; vi < lineGroups.count; vi++) {
-                    if (li >= lineGroups[vi].count) continue;
-                    NSString *line = lineGroups[vi][li];
+                for (NSUInteger vi = 0; vi < aligned.count; vi++) {
+                    id lineObj = aligned[vi][li];
+                    if (lineObj == [NSNull null]) continue;
+                    NSString *line = lineObj;
                     tally[line] = @(tally[line].integerValue + 1);
                     confSum[line] = @(confSum[line].doubleValue + keptConfs[vi].doubleValue);
                     if (!firstSeen[line]) firstSeen[line] = @(vi);
                 }
-                // Tie-break by summed vote confidence, then earliest scale.
-                // Deviation from OCRSnap v1.0.2 (earliest only): a flipped/
-                // garbled scale vote carries low confidence (observed 0.5 vs
-                // 1.0 for correct scales) and must not win a 1-1-1 tie.
                 BOOL tieConf = getenv("BSOCR_TIE_EARLIEST") == NULL;
-                NSString *winner = nil;
+                NSString *winner = refLines[li];
                 for (NSString *line in tally) {
-                    if (!winner ||
+                    if (!tally[winner] ||
                         tally[line].integerValue > tally[winner].integerValue ||
                         (tally[line].integerValue == tally[winner].integerValue &&
                          ((tieConf && confSum[line].doubleValue > confSum[winner].doubleValue + 1e-9) ||

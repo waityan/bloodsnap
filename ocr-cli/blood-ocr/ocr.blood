@@ -87,3 +87,12 @@ test "normalize fullwidth symbols, keep chinese punctuation" {
         assert normalize("路径／Users／x") == "路径/Users/x"
     }
 }
+
+test "normalize icon glyphs, counts, pangu spacing (tweet sample)" {
+    provide { Native } {
+        assert normalize("MAYURI\nく\n@mayuri_3015・12月29日\n心 翻译自 英语 显示原文\n•••\n为什么大家会买16GB和24GB内存 MacBook来做AI开发？\n苹果也提供48GB、64GB和128GB的配置。\n64\n15\n♥ 137\nG")
+            == "MAYURI\n@mayuri_3015・12月29日\n翻译自 英语 显示原文\n为什么大家会买 16GB 和 24GB 内存 MacBook 来做 AI 开发？\n苹果也提供 48GB、64GB 和 128GB 的配置。\n64\n15\n137"
+        assert normalize("2026年12月30日 第3章") == "2026年12月30日 第 3 章"
+        assert normalize("选项\nA\nB") == "选项\nA\nB"
+    }
+}
