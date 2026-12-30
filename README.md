@@ -1,5 +1,8 @@
 # BloodSnap — a desktop tool built with Blood, as a case study
 
+> **macOS only.** BloodSnap runs on macOS (tested on Apple Silicon;
+> Intel untested). There is no Windows or Linux version.
+
 BloodSnap is a macOS screenshot tool written in [Blood](https://blood.dev)
 with thin Objective-C shims for AppKit / ScreenCaptureKit / Vision. It was
 built as a deliberate field test: can Blood ship a real, daily-use desktop
@@ -64,8 +67,9 @@ else gets English. Force it with `BLOODSNAP_LANG=zh|en`.
 | OCR | ⌃⌥T |
 | Scroll capture | ⌃⌥L |
 
-All rebindable in Settings. Click the menu-bar icon for the panel
-(right-click for the menu).
+All rebindable in Settings. Clicking the menu-bar icon (left or right)
+opens a dropdown menu with the five actions; the control panel opens
+from a menu item.
 
 ## Where Blood is used — honestly layered
 
@@ -192,6 +196,9 @@ ecosystem matures.
 
 # BloodSnap（中文）
 
+> **仅支持 macOS。** BloodSnap 只跑 macOS（Apple Silicon 实测，
+> Intel 未验），没有 Windows / Linux 版。
+
 用 [Blood](https://blood.dev) 写的 macOS 截图工具，AppKit /
 ScreenCaptureKit / Vision 走薄 ObjC shim。本仓库定位为 Blood 桌面工具
 实证案例：整个 `.app` 约 **0.7 MB**（近期构建 0.65–0.74 MB），菜单栏
@@ -226,7 +233,8 @@ dmg、装完约 280MB（竞品口径）；我们旧的单功能 OCRSnap 876K 只
 ## 默认热键
 
 框选 ⌃⌥A / 全屏 ⌃⌥S / 贴图 ⌃⌥V / OCR ⌃⌥T / 滚动截屏 ⌃⌥L，
-均可在设置里改。左键点菜单栏图标开面板，右键出菜单。
+均可在设置里改。点菜单栏图标（左键/右键）出下拉菜单，
+操作面板从菜单项打开。
 
 ## Blood 用在哪（诚实分层）
 

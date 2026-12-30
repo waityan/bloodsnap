@@ -1,6 +1,6 @@
 Package {
     name: "bloodsnap"
-    version: "0.3.3"
+    version: "0.3.4"
     entry: "bloodsnap.main"
     toolchain: "0.0.26"
     ffi: Ffi {

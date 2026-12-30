@@ -630,6 +630,14 @@ static BOOL bs_panel_is_visible(void);
 static void bs_hide_panel_if_shown(void);
 static NSMenu *g_status_menu = nil;
 static BOOL g_menu_open = NO; /* 菜单打开时 Esc 归菜单，中央出口不抢 */
+static void bs_show_status_menu(void) {
+    if (!g_status_menu || !g_status_item) return;
+    NSButton *btn = g_status_item.button;
+    bs_log_ns(@"status menu shown");
+    [g_status_menu popUpMenuPositioningItem:nil
+        atLocation:NSMakePoint(0, btn.bounds.size.height + 2)
+            inView:btn];
+}
 @interface BSMenuTarget : NSObject <NSMenuDelegate>
 @end
 @implementation BSMenuTarget
@@ -673,16 +681,9 @@ static BOOL g_menu_open = NO; /* 菜单打开时 Esc 归菜单，中央出口不
         (e.modifierFlags & NSEventModifierFlagControl) != 0;
     bs_log_ns([NSString stringWithFormat:
         @"status item clicked right=%d type=%ld", right, (long)e.type]);
-    if (right && g_status_menu) {
-        NSButton *btn = g_status_item.button;
-        [g_status_menu popUpMenuPositioningItem:nil
-            atLocation:NSMakePoint(0, btn.bounds.size.height + 2)
-                inView:btn];
-    } else if (bs_panel_is_visible()) {
-        bs_hide_panel_if_shown();
-    } else {
-        bs_show_panel();
-    }
+    /* 左键/右键/Ctrl 统一弹下拉菜单（2026-12-30 用户令：点菜单栏
+       图标别直接弹出窗口）；操作面板从菜单项打开。 */
+    bs_show_status_menu();
 }
 - (void)panelSettings:(id)sender {
     (void)sender;
@@ -782,6 +783,13 @@ static void bs_handle_url(NSURL *u) {
     NSString *head = segs.count ? segs[0] : @"";
     if ([head isEqualToString:@"panel"]) {
         bs_request_panel(@"url-scheme");
+        return;
+    }
+    if ([head isEqualToString:@"menu"]) {
+        /* bloodsnap://menu — 弹菜单栏下拉菜单（诊断/验收，与点击
+           图标同路；只弹菜单不抓屏，不受 URL 动作安全门限制）。 */
+        bs_log_ns(@"status menu requested via url-scheme");
+        bs_show_status_menu();
         return;
     }
     if ([head isEqualToString:@"permission"] && segs.count >= 2) {
@@ -1040,7 +1048,7 @@ static void bs_build_menu(void) {
     g_status_item.button.toolTip =
         BS_L(@"BloodSnap 小截图工具", @"BloodSnap screenshot tool");
 
-    /* 左键开操作面板、右键/Ctrl 出菜单（五动作+设置+退出，与面板
+    /* 左键/右键/Ctrl 统一出下拉菜单（五动作+打开操作面板+设置+退出，与面板
        同源同一 dispatch）；故不挂 statusItem.menu，改 button action
        按事件类型分流（statusClicked:）。 */
     NSMenu *menu = [[NSMenu alloc] init];
@@ -1057,10 +1065,11 @@ static void bs_build_menu(void) {
     }
     [menu addItem:[NSMenuItem separatorItem]];
     struct { NSString *title; int tag; } extra[] = {
+        {BS_L(@"打开操作面板", @"Open Panel"), 9},
         {BS_L(@"设置…", @"Settings…"), 5},
         {BS_L(@"退出 BloodSnap", @"Quit BloodSnap"), 6},
     };
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         NSMenuItem *item = [[NSMenuItem alloc]
             initWithTitle:extra[i].title action:@selector(menuAction:)
             keyEquivalent:@""];
@@ -1077,7 +1086,7 @@ static void bs_build_menu(void) {
 }
 
 /* ================= 操作面板（紧凑窗，2026-12-30 重做） =================
-   菜单栏左键开面板、右键/Ctrl 出菜单（五动作+设置+退出同源）；
+   菜单栏点击出下拉菜单、面板从菜单项打开（五动作同源）；
    bloodsnap://panel 照常。顶部图标+名称+版本+设置/退出，五动作
    两列网格（图标+名称+当前热键小字，读 config 实时键位）+关闭
    贴图，底部授权状态行（缺项点击直达系统设置隐私页）。点击走
@@ -1220,7 +1229,7 @@ static void bs_build_panel(void) {
     name.font = [NSFont boldSystemFontOfSize:17];
     name.frame = NSMakeRect(pad + 46, headerY + 20, 150, 22);
     [content addSubview:name];
-    NSTextField *ver = [NSTextField labelWithString:@"0.3.3"];
+    NSTextField *ver = [NSTextField labelWithString:@"0.3.4"];
     ver.font = [NSFont systemFontOfSize:12];
     ver.textColor = [NSColor secondaryLabelColor];
     ver.frame = NSMakeRect(pad + 46, headerY + 2, 150, 16);
@@ -1321,7 +1330,7 @@ int bs_app_init(void) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         bs_log_ns([NSString stringWithFormat:
-            @"BloodSnap 0.3.3 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
+            @"BloodSnap 0.3.4 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
         bs_log_ns([NSString stringWithFormat:@"launch args=%@ pid=%d",
             [[NSProcessInfo processInfo].arguments
                 componentsJoinedByString:@" "],
