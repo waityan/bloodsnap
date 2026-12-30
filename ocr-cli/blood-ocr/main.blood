@@ -1,0 +1,72 @@
+namespace bsocr
+
+// CLI: bsocr <image> [--copy] | bsocr --warmup | bsocr --batch <list-file>
+// Single: recognized text to stdout, meta line to stderr.
+// Batch: one TSV line per image: path, status, conf_milli, observations,
+//        elapsed_ms, escaped_text (backslash/newline/tab escaped).
+
+fn escape(text: str) -> str {
+    text.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r")
+}
+
+fn meta(outcome: Outcome) -> str {
+    "status=${outcome.status} conf_milli=${outcome.confidence_milli} observations=${outcome.observations} elapsed_ms=${outcome.elapsed_ms}"
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    provide { Native } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.eprintln("usage: bsocr <image> [--copy] | bsocr --warmup | bsocr --batch <list-file>")
+            return 2
+        }
+        let first = args[0]
+        if first == "--warmup" {
+            let outcome = warm_up()
+            std.sys.Stdio.write_out("warmup status=${outcome.status} elapsed_ms=${outcome.elapsed_ms}\n")?
+            return if outcome.status == 0 { 0 } else { 1 }
+        }
+        if first == "--config" {
+            std.sys.Stdio.write_out("${configuration()}\n")?
+            return 0
+        }
+        if first == "--batch" {
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("usage: bsocr --batch <list-file>")
+                return 2
+            }
+            let list = std.sys.Fs.read_text(args[1])?
+            let lines = list.lines()
+            let failures: u64 = 0
+            for i in 0..lines.len() {
+                let path = lines.get_cloned(i) ?? ""
+                if path.is_empty() {
+                    continue
+                }
+                let bytes = std.sys.Fs.read(path) ?? []
+                let outcome = recognize_image(bytes)
+                if outcome.status != 0 {
+                    failures += 1
+                }
+                std.sys.Stdio.write_out("${path}\t${outcome.status}\t${outcome.confidence_milli}\t${outcome.observations}\t${outcome.elapsed_ms}\t${escape(outcome.text)}\n")?
+            }
+            return if failures == 0 { 0 } else { 1 }
+        }
+        let bytes = std.sys.Fs.read(first)?
+        let outcome = recognize_image(bytes)
+        std.sys.Stdio.eprintln(meta(outcome))
+        if outcome.status != 0 {
+            return 1
+        }
+        std.sys.Stdio.write_out("${outcome.text}\n")?
+        if args.len() > 1 && args[1] == "--copy" {
+            if copy_to_clipboard(outcome.text) {
+                std.sys.Stdio.eprintln("copied to clipboard")
+            } else {
+                std.sys.Stdio.eprintln("clipboard copy failed")
+                return 1
+            }
+        }
+        0
+    }
+}

@@ -1,0 +1,89 @@
+namespace bsocr
+
+// Blood-side OCR module interface for the screenshot tool.
+// Recognition runs in the thin ObjC shim (shim.m) over Apple Vision with
+// OCRSnap v1.0.2 parameters; this file is the stable surface integrators call.
+
+extern service Native {
+    fn recognize(image: [u8], mut out: [u8], mut out_len: u64, mut conf_milli: i64, mut observations: i64) -> i32 = "bsocr_recognize"
+    fn warm_up() -> i32 = "bsocr_warm_up"
+    fn normalize_text(input: [u8], mut out: [u8], mut out_len: u64) -> i32 = "bsocr_normalize_text"
+    fn copy_to_clipboard(input: [u8]) -> i32 = "bsocr_copy_to_clipboard"
+}
+
+pub struct Outcome {
+    pub text: str
+    pub status: i64
+    pub confidence_milli: i64
+    pub observations: i64
+    pub elapsed_ms: i64
+}
+
+pub fn configuration() -> str {
+    "Vision VNRecognizeTextRequest rev2 accurate languages=[zh-Hans,en-US] languageCorrection=on autoDetect=off vote=1.0/1.4/2.0 (+2.8 if height<=20px) tie=confidence-then-earliest normalize=fullwidth-symbols"
+}
+
+// Recognize encoded image bytes (PNG/JPEG/etc). Status: 0 ok, 1 invalid image,
+// 2 vision error, 3 output too large for the internal buffer.
+pub fn recognize_image(image: [u8]) -> Outcome needs { Native } {
+    let start = std.perf.now_ns()
+    let out = Vec.filled<u8>(262144, 0)
+    let out_len: u64 = 0
+    let conf_milli: i64 = 0
+    let observations: i64 = 0
+    let status = Native.recognize(image, mut out, mut out_len, mut conf_milli, mut observations)
+    let elapsed_ms = (std.perf.now_ns() - start) / 1000000
+    let text = if status == 0 {
+        std.text.from_utf8(out.slice(0, out_len)) ?? ""
+    } else {
+        ""
+    }
+    Outcome {
+        text: text
+        status: status.to_i64()
+        confidence_milli: conf_milli
+        observations: observations
+        elapsed_ms: elapsed_ms.to_i64()
+    }
+}
+
+// Single-scale warm-up with the same Vision config; call at app start and
+// periodically to keep the recognition network compiled/loaded.
+// Returns (status, elapsed_ms) packed as Outcome with empty text.
+pub fn warm_up() -> Outcome needs { Native } {
+    let start = std.perf.now_ns()
+    let status = Native.warm_up()
+    let elapsed_ms = (std.perf.now_ns() - start) / 1000000
+    Outcome {
+        text: ""
+        status: status.to_i64()
+        confidence_milli: 0
+        observations: 0
+        elapsed_ms: elapsed_ms.to_i64()
+    }
+}
+
+pub fn normalize(text: str) -> str needs { Native } {
+    let out = Vec.filled<u8>(262144, 0)
+    let out_len: u64 = 0
+    let status = Native.normalize_text(std.bytes.of_str(text), mut out, mut out_len)
+    if status == 0 {
+        std.text.from_utf8(out.slice(0, out_len)) ?? text
+    } else {
+        text
+    }
+}
+
+// Reserved for the screenshot tool flow: recognized text -> general pasteboard.
+pub fn copy_to_clipboard(text: str) -> bool needs { Native } {
+    Native.copy_to_clipboard(std.bytes.of_str(text)) == 0
+}
+
+test "normalize fullwidth symbols, keep chinese punctuation" {
+    provide { Native } {
+        assert normalize("＊＊静默截图 OCR＊工具：") == "**静默截图 OCR*工具："
+        assert normalize("中文，标点。不该动：；！？") == "中文，标点。不该动：；！？"
+        assert normalize("２０２６年全角数字保留") == "２０２６年全角数字保留"
+        assert normalize("路径／Users／x") == "路径/Users/x"
+    }
+}

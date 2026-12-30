@@ -1,0 +1,686 @@
+namespace stitch
+
+// Long-screenshot stitching core. Pure Blood, no platform calls: the capture
+// layer feeds RGBA8 frames top-down and receives one tall RGBA8 image.
+// Two drivers share this core:
+//   - manual follow: user scrolls, caller polls frames and pushes each
+//     with hint=-1 (unknown displacement);
+//   - auto scroll: caller injects a scroll step and pushes with
+//     hint=expected shift in pixels (step points x backing scale).
+//
+// Model: every frame is [fixed top bar][scrolling content][fixed bottom
+// bar]. Bars are detected from the first pair of frames that actually
+// moved; each later frame is aligned to the last accepted frame (the
+// anchor) and only rows beyond the high-water offset are appended, so
+// bars appear exactly once and rolling back never deletes or duplicates
+// rows: offset moves down/up freely, height only grows.
+//
+// Alignment is tolerant, not exact: real browser frames re-rasterize text
+// at sub-pixel phases and carry animation/hover changes, so exact row
+// hashes match ~0% of rows. Each row is reduced to a signature of
+// 4px-block mean gray quantized to 16 levels; two rows match when the
+// mean absolute signature difference is within row_tol_centi. A shift
+// candidate scores matched/overlap rows; it is accepted at >=700
+// permille only when it also beats the best far candidate by
+// min_gap_permille (or is near-perfect, or the hint confirms it), so
+// periodic/blank aliases fail closed instead of stitching wrong rows.
+// Shift search is capped at 85% of frame height (fast manual scroll:
+// one poll interval may move most of a frame; a hint may extend it
+// further for large auto steps). Alignment failure never poisons the stitcher:
+// the anchor is kept, so scrolling back into overlap recovers.
+
+pub const STATUS_ACCEPTED: u64 = 0
+pub const STATUS_UNCHANGED: u64 = 1
+pub const STATUS_SMALL_PENDING: u64 = 2
+pub const STATUS_ROLLED_BACK: u64 = 3
+pub const STATUS_BELOW_HIGH_WATER: u64 = 4
+pub const STATUS_ALIGN_FAILED: u64 = 5
+pub const STATUS_FATAL: u64 = 6
+
+@derive(Copy)
+pub struct Options {
+    // Right-edge pixels excluded from matching (scrollbar strip).
+    ignore_right_px: u64 = 0
+    // Minimum overlapping content rows for an alignment to be trusted.
+    min_overlap: u64 = 48
+    // Minimum matched/overlap rows, permille, for an alignment.
+    min_match_permille: u64 = 700
+    // Row-match tolerance: mean absolute signature difference, in
+    // hundredths of a quantization level (100 = 1 level = 16 gray).
+    // Calibrated on synthetic sub-pixel/noise/hover frames: true-shift
+    // rows score 889-1000 permille matched at 100, wrong shifts <=518.
+    row_tol_centi: u64 = 100
+    // Best candidate must beat the best far candidate (>3px away) by
+    // this many permille, unless near-perfect or hint-confirmed.
+    min_gap_permille: u64 = 40
+    // Shift search cap, permille of frame height, each direction.
+    // A hint beyond the cap extends the search to the hint.
+    max_shift_permille: u64 = 850
+    // Movements smaller than this accumulate against the anchor
+    // instead of appending (status small_pending); accept_pending()
+    // flushes the remainder before finish().
+    min_step_px: u64 = 8
+    // A bar row may differ from the first frame by at most this many
+    // permille of full scale (clock digits, blinking cursor in a bar).
+    // The effective bar tolerance is at least the row tolerance.
+    fixed_tol_permille: u64 = 40
+    // Top+bottom bars together may claim at most this permille of the
+    // frame height. Guards against tolerant detection absorbing
+    // similar-looking content rows on small scroll steps, which would
+    // shrink the content zone below a usable overlap. Raise it only
+    // for captures whose real chrome is taller than a quarter frame.
+    max_fixed_permille: u64 = 250
+}
+
+@derive(Copy)
+pub struct PushResult {
+    ok: bool
+    // Rows appended by this frame (= appended). Kept as `shift` for
+    // compatibility: in auto mode appended == movement.
+    shift: u64
+    matched: u64
+    overlap: u64
+    // A far candidate scored within min_gap of the chosen shift and no
+    // hint resolved it; the smallest displacement was chosen.
+    ambiguous: bool
+    // No movement: end of scroll in auto mode; in manual mode just a
+    // static poll frame (keep following).
+    ended: bool
+    // STATUS_* code.
+    status: u64
+    // Signed movement vs the anchor frame, px (+down / -up). On
+    // align failure this is the best candidate found (diagnostic).
+    delta: i64
+    // Current viewport content offset vs the first frame, px. May go
+    // negative if the user rolls back above the starting frame.
+    offset: i64
+    // Stitched height so far including both bars, px. Never shrinks.
+    height: u64
+    appended: u64
+    score_permille: u64
+    second_permille: u64
+}
+
+pub struct Stitched {
+    width: u64
+    height: u64
+    top: u64
+    bottom: u64
+    // Appended rows per accepted frame that grew the image;
+    // height == frame_h + sum(shifts).
+    shifts: Vec<u64>
+    offset: i64
+    high_water: u64
+    // RGBA8, row-major, top-down, width * height * 4 bytes.
+    pixels: Vec<u8>
+}
+
+pub struct Stitcher {
+    priv w: u64
+    priv h: u64
+    priv opts: Options
+    priv nb: u64
+    priv block_w: u64
+    priv frames_seen: u64
+    priv detected: bool
+    priv top: u64
+    priv bottom: u64
+    priv prev: Vec<u8>
+    priv prev_sig: Vec<u8>
+    priv out: std.bytes.Bytes
+    priv bottom_rows: Vec<u8>
+    priv shifts: Vec<u64>
+    priv offset: i64
+    priv high_water: i64
+    priv failed: bool
+    priv pending_hint: i64
+    priv has_pending: bool
+    priv pending_frame: Vec<u8>
+    priv pending_sig: Vec<u8>
+}
+
+pub fn Stitcher.new(w: u64, h: u64, move opts: Options) -> Stitcher {
+    let cols = if opts.ignore_right_px < w { w - opts.ignore_right_px } else { w }
+    let nb = if cols / 4 >= 1 { cols / 4 } else { 1 }
+    let block_w = if cols >= 4 { 4 } else { cols }
+    Stitcher {
+        w: w,
+        h: h,
+        opts: opts,
+        nb: nb,
+        block_w: block_w,
+        frames_seen: 0,
+        detected: false,
+        top: 0,
+        bottom: 0,
+        prev: [],
+        prev_sig: [],
+        out: std.bytes.Bytes.new(),
+        bottom_rows: [],
+        shifts: [],
+        offset: 0,
+        high_water: 0,
+        failed: false,
+        pending_hint: 0,
+        has_pending: false,
+        pending_frame: [],
+        pending_sig: [],
+    }
+}
+
+// Current viewport content offset vs the first frame (px, may be < 0).
+pub fn Stitcher.offset(s: Stitcher) -> i64 {
+    s.offset
+}
+
+// Stitched height including bars (px); frame height before detection.
+pub fn Stitcher.height(s: Stitcher) -> u64 {
+    if s.detected { (s.h.to_i64() + s.high_water).to_u64() } else { s.h }
+}
+
+pub fn Stitcher.high_water(s: Stitcher) -> u64 {
+    s.high_water.to_u64()
+}
+
+pub fn Stitcher.top_bar(s: Stitcher) -> u64 {
+    s.top
+}
+
+pub fn Stitcher.bottom_bar(s: Stitcher) -> u64 {
+    s.bottom
+}
+
+priv fn abs_i64(v: i64) -> i64 {
+    if v < 0 { -v } else { v }
+}
+
+priv fn copy_of(frame: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(frame)
+    out
+}
+
+// Row signatures: per row, nb blocks of block_w px; each block is the
+// mean gray (2r+3g+b)/6 quantized to 16 levels (value 0..15).
+priv fn sig_of(s: Stitcher, frame: [u8]) -> Vec<u8> {
+    let row_bytes = s.w * 4
+    let denom = s.block_w * 6 * 16
+    let out: Vec<u8> = []
+    for r in 0..s.h {
+        let base = r * row_bytes
+        for b in 0..s.nb {
+            let sum: u64 = 0
+            for x in 0..s.block_w {
+                let i = base + (b * s.block_w + x) * 4
+                sum += frame[i].to_u64() * 2 + frame[i + 1].to_u64() * 3 + frame[i + 2].to_u64()
+            }
+            let q = sum / denom
+            out.push_byte((if q > 15 { 15 } else { q }).to_u8())
+        }
+    }
+    out
+}
+
+// Do two signature rows match within tol_centi (mean abs difference,
+// hundredths of a level), sampling every block_stride-th block?
+priv fn row_match(s: Stitcher, a: [u8], a_row: u64, b: [u8], b_row: u64,
+                  block_stride: u64, tol_centi: u64) -> bool {
+    let sampled = (s.nb + block_stride - 1) / block_stride
+    let limit = tol_centi * sampled / 100
+    let a_base = a_row * s.nb
+    let b_base = b_row * s.nb
+    let sum: u64 = 0
+    let blk: u64 = 0
+    while blk < s.nb {
+        let d = a[a_base + blk].to_i64() - b[b_base + blk].to_i64()
+        sum += abs_i64(d).to_u64()
+        if sum > limit {
+            return false
+        }
+        blk += block_stride
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Score {
+    matched: u64
+    total: u64
+}
+
+// Matched/total content rows if the current frame is displaced by
+// delta vs the anchor (+down: cur row i == anchor row i+delta).
+priv fn score_delta(s: Stitcher, cur_sig: [u8], delta: i64,
+                    row_stride: u64, block_stride: u64) -> Score {
+    let ch = (s.h - s.top - s.bottom).to_i64()
+    let n = ch - abs_i64(delta)
+    if n <= 0 {
+        return Score { matched: 0, total: 0 }
+    }
+    let matched: u64 = 0
+    let total: u64 = 0
+    let i: i64 = 0
+    while i < n {
+        let prev_row = (s.top.to_i64() + i + if delta > 0 { delta } else { 0 }).to_u64()
+        let cur_row = (s.top.to_i64() + i + if delta < 0 { -delta } else { 0 }).to_u64()
+        if row_match(s, s.prev_sig, prev_row, cur_sig, cur_row,
+                     block_stride, s.opts.row_tol_centi) {
+            matched += 1
+        }
+        total += 1
+        i += row_stride.to_i64()
+    }
+    Score { matched: matched, total: total }
+}
+
+priv fn detect_bars(mut s: Stitcher, sig: [u8]) {
+    // Bar tolerance: at least the row tolerance, more if the caller
+    // asked for a looser fixed-bar allowance.
+    let fixed_centi = s.opts.fixed_tol_permille * 16 / 10
+    let tol = if fixed_centi > s.opts.row_tol_centi { fixed_centi } else { s.opts.row_tol_centi }
+    let block_stride = if s.nb >= 64 { 2 } else { 1 }
+    let cap = s.h / 3
+    let top: u64 = 0
+    while top < cap && row_match(s, s.prev_sig, top, sig, top, block_stride, tol) {
+        top += 1
+    }
+    let bottom: u64 = 0
+    while bottom < cap {
+        let r = s.h - 1 - bottom
+        if row_match(s, s.prev_sig, r, sig, r, block_stride, tol) {
+            bottom += 1
+        } else {
+            break
+        }
+    }
+    while (top + bottom) * 1000 > s.h * s.opts.max_fixed_permille {
+        if top >= bottom && top > 0 {
+            top -= 1
+        } else if bottom > 0 {
+            bottom -= 1
+        } else {
+            break
+        }
+    }
+    s.top = top
+    s.bottom = bottom
+    s.detected = true
+    // Seed output with the anchor's top bar + content; remember its
+    // bottom bar (refreshed whenever the high-water mark grows, so
+    // finish() after a rollback still closes with the right rows).
+    let row_bytes = s.w * 4
+    let content_end = s.h - bottom
+    s.out.push_bytes(s.prev[0..content_end * row_bytes])
+    s.bottom_rows = copy_of(s.prev[content_end * row_bytes..s.h * row_bytes])
+}
+
+@derive(Copy)
+priv struct AlignOut {
+    accepted: bool
+    delta: i64
+    matched: u64
+    overlap: u64
+    score: u64
+    second: u64
+    ambiguous: bool
+}
+
+priv fn score_at(full_score: Vec<i64>, max_up: i64, max_down: i64, v: i64) -> i64 {
+    if v < -max_up || v > max_down { -1 } else { full_score[(v + max_up).to_u64()] }
+}
+
+priv fn align(s: Stitcher, cur_sig: [u8], hint: i64) -> AlignOut {
+    let ch = (s.h - s.top - s.bottom).to_i64()
+    let fail = AlignOut { accepted: false, delta: 0, matched: 0, overlap: 0,
+                          score: 0, second: 0, ambiguous: false }
+    if ch <= s.opts.min_overlap.to_i64() {
+        return fail
+    }
+    let cap = (s.h * s.opts.max_shift_permille / 1000).to_i64()
+    // Search may reach overlap 8; min_overlap is enforced at
+    // acceptance for unhinted candidates (bar over-absorption can
+    // shrink the content zone a few rows below the caller's floor).
+    let room = ch - 8
+    let want_down = if hint > cap { hint + 16 } else { cap }
+    let want_up = if hint < -1 && -hint > cap { -hint + 16 } else { cap }
+    let max_down = if want_down < room { want_down } else { room }
+    let max_up = if want_up < room { want_up } else { room }
+    let range_len = (max_up + max_down + 1).to_u64()
+    // Stage 1: coarse score for every candidate (subsampled rows and
+    // blocks). Stage 2: full score for the top distinct candidates,
+    // their +-3 neighbourhood, delta 0, and the hint.
+    let ch_u = ch.to_u64()
+    let row_stride = if ch_u >= 256 { 4 } else if ch_u >= 128 { 2 } else { 1 }
+    let coarse_block = if s.nb >= 128 { 4 } else if s.nb >= 32 { 2 } else { 1 }
+    let full_block = if s.nb >= 64 { 2 } else { 1 }
+    let coarse = Vec.filled<u64>(range_len, 0)
+    let d: i64 = -max_up
+    while d <= max_down {
+        let sc = score_delta(s, cur_sig, d, row_stride, coarse_block)
+        coarse[(d + max_up).to_u64()] = if sc.total > 0 { sc.matched * 1000 / sc.total } else { 0 }
+        d += 1
+    }
+    let picked: Vec<i64> = []
+    for _pick in 0..24 {
+        let best_d: i64 = 0
+        let best_score: i64 = -1
+        let best_overlap: i64 = -1
+        let cand: i64 = -max_up
+        while cand <= max_down {
+            let near_picked = false
+            for p in 0..picked.len() {
+                if abs_i64(cand - picked[p]) <= 3 {
+                    near_picked = true
+                }
+            }
+            if !near_picked {
+                let sc = coarse[(cand + max_up).to_u64()].to_i64()
+                let ov = ch - abs_i64(cand)
+                if sc > best_score || (sc == best_score && ov > best_overlap) {
+                    best_score = sc
+                    best_overlap = ov
+                    best_d = cand
+                }
+            }
+            cand += 1
+        }
+        if best_score < 0 {
+            break
+        }
+        picked.push(best_d)
+    }
+    // Always refine 0 (unchanged check) and the hint (periodic move).
+    if abs_i64(0) <= max_down {
+        picked.push(0)
+    }
+    if hint != -1 && hint >= -max_up && hint <= max_down {
+        picked.push(hint)
+    }
+    let full_score = Vec.filled<i64>(range_len, -1)
+    let full_matched = Vec.filled<u64>(range_len, 0)
+    let full_overlap = Vec.filled<u64>(range_len, 0)
+    for p in 0..picked.len() {
+        let dd: i64 = picked[p] - 3
+        while dd <= picked[p] + 3 {
+            if dd >= -max_up && dd <= max_down && full_score[(dd + max_up).to_u64()] < 0 {
+                let sc = score_delta(s, cur_sig, dd, 1, full_block)
+                let idx = (dd + max_up).to_u64()
+                full_matched[idx] = sc.matched
+                full_overlap[idx] = sc.total
+                full_score[idx] = if sc.total > 0 {
+                    (sc.matched * 1000 / sc.total).to_i64()
+                } else { 0 }
+            }
+            dd += 1
+        }
+    }
+    let best_score: i64 = -1
+    let dd: i64 = -max_up
+    while dd <= max_down {
+        let sc = full_score[(dd + max_up).to_u64()]
+        if sc > best_score {
+            best_score = sc
+        }
+        dd += 1
+    }
+    // Periodic whole-period move: frame looks unchanged but the hinted
+    // shift and at least one other far shift also match near-perfectly.
+    let periodic_move = hint > 0 && score_at(full_score, max_up, max_down, 0) >= 990 && score_at(full_score, max_up, max_down, hint) >= 990
+    let far_perfect: u64 = 0
+    if periodic_move {
+        let dd2: i64 = -max_up
+        while dd2 <= max_down {
+            if abs_i64(dd2) > 3 && full_score[(dd2 + max_up).to_u64()] >= 990 {
+                far_perfect += 1
+            }
+            dd2 += 1
+        }
+    }
+    let chosen: i64 = 0
+    if periodic_move && far_perfect >= 2 {
+        chosen = hint
+    } else if hint != -1 {
+        if score_at(full_score, max_up, max_down, 0) >= 990 && hint != 0 {
+            // Unchanged frame; never invent rows from an alias.
+            chosen = 0
+        } else {
+            // Among near-best candidates, nearest the hint wins.
+            let best_dist: i64 = -1
+            let dd3: i64 = -max_up
+            while dd3 <= max_down {
+                let sc = full_score[(dd3 + max_up).to_u64()]
+                if sc >= best_score - 15 {
+                    let dist = abs_i64(dd3 - hint)
+                    if best_dist < 0 || dist < best_dist {
+                        best_dist = dist
+                        chosen = dd3
+                    }
+                }
+                dd3 += 1
+            }
+        }
+    } else {
+        // No hint: smallest displacement among near-best candidates
+        // (also resolves sub-pixel +-1 ties toward fewer new rows).
+        let best_abs: i64 = -1
+        let dd4: i64 = -max_up
+        while dd4 <= max_down {
+            let sc = full_score[(dd4 + max_up).to_u64()]
+            if sc >= best_score - 15 {
+                let a = abs_i64(dd4)
+                if best_abs < 0 || a < best_abs || (a == best_abs && dd4 > chosen) {
+                    best_abs = a
+                    chosen = dd4
+                }
+            }
+            dd4 += 1
+        }
+    }
+    let chosen_score = score_at(full_score, max_up, max_down, chosen)
+    let second: i64 = 0
+    let dd5: i64 = -max_up
+    while dd5 <= max_down {
+        if abs_i64(dd5 - chosen) > 3 {
+            let sc = full_score[(dd5 + max_up).to_u64()]
+            if sc > second {
+                second = sc
+            }
+        }
+        dd5 += 1
+    }
+    let hint_tol = if abs_i64(hint) / 8 > 8 { abs_i64(hint) / 8 } else { 8 }
+    let hint_resolved = hint != -1 && abs_i64(chosen - hint) <= hint_tol
+    let idx = (chosen + max_up).to_u64()
+    let accepted = chosen_score >= s.opts.min_match_permille.to_i64()
+        && (full_overlap[idx] >= s.opts.min_overlap || hint_resolved)
+        && (chosen_score - second >= s.opts.min_gap_permille.to_i64()
+            || chosen_score >= 990
+            || hint_resolved)
+    AlignOut {
+        accepted: accepted,
+        delta: chosen,
+        matched: full_matched[idx],
+        overlap: full_overlap[idx],
+        score: chosen_score.to_u64(),
+        second: second.to_u64(),
+        ambiguous: hint == -1 && second >= chosen_score - s.opts.min_gap_permille.to_i64()
+            && chosen_score >= s.opts.min_match_permille.to_i64(),
+    }
+}
+
+priv fn result_of(s: Stitcher, ok: bool, status: u64, delta: i64,
+                  matched: u64, overlap: u64, ambiguous: bool, ended: bool,
+                  appended: u64, score: u64, second: u64) -> PushResult {
+    PushResult {
+        ok: ok,
+        shift: appended,
+        matched: matched,
+        overlap: overlap,
+        ambiguous: ambiguous,
+        ended: ended,
+        status: status,
+        delta: delta,
+        offset: s.offset,
+        height: Stitcher.height(s),
+        appended: appended,
+        score_permille: score,
+        second_permille: second,
+    }
+}
+
+priv fn push_frame(mut s: Stitcher, frame: [u8], sig: [u8], hint: i64,
+                   force: bool) -> PushResult {
+    if s.frames_seen == 0 {
+        s.prev = copy_of(frame)
+        s.prev_sig = copy_of(sig)
+        s.frames_seen = 1
+        return result_of(s, true, STATUS_ACCEPTED, 0, 0, 0, false, false, 0, 0, 0)
+    }
+    if !s.detected {
+        // Same-position matched fraction: only a near-identical frame
+        // (static, or periodic/blank content moving unseen) waits;
+        // anything else detects bars and aligns. A static frame with
+        // a large animation area may detect bars early and absorb
+        // some content rows into them (capped by max_fixed_permille);
+        // the tall image stays contiguous, only the content zone
+        // shrinks.
+        let block_stride = if s.nb >= 64 { 2 } else { 1 }
+        let same: u64 = 0
+        for r in 0..s.h {
+            if row_match(s, s.prev_sig, r, sig, r, block_stride, s.opts.row_tol_centi) {
+                same += 1
+            }
+        }
+        let same_score = same * 1000 / s.h
+        if same_score >= 990 {
+            if hint > 0 {
+                // May be periodic/blank content moving unseen; keep the
+                // anchor and let displacement accumulate.
+                s.pending_hint += hint
+                return result_of(s, true, STATUS_UNCHANGED, 0, same, s.h,
+                                 false, false, 0, same_score, 0)
+            }
+            return result_of(s, true, STATUS_UNCHANGED, 0, same, s.h,
+                             false, true, 0, same_score, 0)
+        }
+        detect_bars(mut s, sig)
+    }
+    let effective_hint = if hint >= 0 { hint + s.pending_hint } else { hint }
+    s.pending_hint = 0
+    let a = align(s, sig, effective_hint)
+    if !a.accepted {
+        // Failure does not poison the stitcher: the anchor still holds
+        // the last accepted frame, so the caller can scroll back into
+        // overlap (or slow down) and recover; finish() still returns
+        // everything stitched so far.
+        s.has_pending = false
+        return result_of(s, false, STATUS_ALIGN_FAILED, a.delta, a.matched,
+                         a.overlap, a.ambiguous, false, 0, a.score, a.second)
+    }
+    if a.delta == 0 {
+        s.has_pending = false
+        return result_of(s, true, STATUS_UNCHANGED, 0, a.matched, a.overlap,
+                         a.ambiguous, true, 0, a.score, a.second)
+    }
+    if !force && abs_i64(a.delta) < s.opts.min_step_px.to_i64() {
+        // Small movement: keep the anchor so displacement accumulates
+        // instead of appending jitter rows. accept_pending() flushes.
+        s.pending_frame = copy_of(frame)
+        s.pending_sig = copy_of(sig)
+        s.has_pending = true
+        return result_of(s, true, STATUS_SMALL_PENDING, a.delta, a.matched,
+                         a.overlap, a.ambiguous, false, 0, a.score, a.second)
+    }
+    let new_offset = s.offset + a.delta
+    let appended: u64 = 0
+    let status = STATUS_ACCEPTED
+    if a.delta < 0 {
+        status = STATUS_ROLLED_BACK
+    } else if new_offset <= s.high_water {
+        status = STATUS_BELOW_HIGH_WATER
+    }
+    if new_offset > s.high_water {
+        appended = (new_offset - s.high_water).to_u64()
+        let row_bytes = s.w * 4
+        let content_end = s.h - s.bottom
+        let strip_start = content_end - appended
+        s.out.push_bytes(frame[strip_start * row_bytes..content_end * row_bytes])
+        s.shifts.push(appended)
+        s.high_water = new_offset
+        s.bottom_rows = copy_of(frame[content_end * row_bytes..s.h * row_bytes])
+    }
+    s.offset = new_offset
+    s.prev = copy_of(frame)
+    s.prev_sig = copy_of(sig)
+    s.frames_seen += 1
+    s.has_pending = false
+    result_of(s, true, status, a.delta, a.matched, a.overlap,
+              a.ambiguous, false, appended, a.score, a.second)
+}
+
+// Feed one frame. hint is the expected signed shift in pixels, or -1
+// when unknown (manual follow). On ok=false nothing was appended and
+// the anchor is unchanged; the caller should prompt the user to scroll
+// back / slow down, or finish() with what is stitched so far.
+pub fn Stitcher.push(mut s: Stitcher, frame: [u8], hint: i64) -> PushResult {
+    if s.failed || s.w == 0 || s.h == 0 || frame.len() != s.w * s.h * 4 {
+        s.failed = true
+        return result_of(s, false, STATUS_FATAL, 0, 0, 0, false, false, 0, 0, 0)
+    }
+    let sig = sig_of(s, frame)
+    push_frame(mut s, frame, sig, hint, false)
+}
+
+// Flush a pending small movement (< min_step_px) before finish(), so
+// the last few rows are not lost. No-op when nothing is pending.
+pub fn Stitcher.accept_pending(mut s: Stitcher) -> PushResult {
+    if !s.has_pending {
+        return result_of(s, true, STATUS_UNCHANGED, 0, 0, 0, false, true, 0, 0, 0)
+    }
+    let frame = s.pending_frame.clone()
+    let sig = s.pending_sig.clone()
+    s.has_pending = false
+    push_frame(mut s, frame, sig, -1, true)
+}
+
+pub fn Stitcher.finish(move s: Stitcher) -> Stitched {
+    let height: u64 = 0
+    if s.detected && s.frames_seen > 0 {
+        // Bottom bar once, from the frame that set the high-water mark
+        // (not necessarily the last frame after a rollback).
+        s.out.push_bytes(s.bottom_rows)
+        height = (s.h.to_i64() + s.high_water).to_u64()
+    } else if s.frames_seen >= 1 {
+        s.out.push_bytes(s.prev)
+        height = s.h
+    }
+    Stitched {
+        width: s.w,
+        height: height,
+        top: s.top,
+        bottom: s.bottom,
+        shifts: s.shifts.clone(),
+        offset: s.offset,
+        high_water: s.high_water.to_u64(),
+        pixels: s.out.into_vec(),
+    }
+}
+
+// 集成层构造入口（Options 只能在本 namespace 内构建）。
+// 手动跟拍与自动滚动共用同一拼接器：手动喂帧 hint=-1，自动喂
+// hint=预期位移像素；读 r.status/r.offset/r.height 或
+// stitcher.offset()/height()，完成前 accept_pending() 再 finish()。
+pub fn make_stitcher(w: u64, h: u64, ignore_right_px: u64) -> Stitcher {
+    // Fast manual scroll (2026-12-30): shift search to 85% of frame
+    // height; min_overlap floor h/10 (at least 48) so a true 80%
+    // step (overlap ~15-20% of frame) is not rejected for overlap
+    // alone. Score + second-candidate gap gates still fail closed
+    // on spurious small-overlap matches, and a caller hint that
+    // resolves to the chosen shift also waives the overlap floor.
+    let min_overlap = if h / 10 > 48 { h / 10 } else { 48 }
+    Stitcher.new(w, h, move Options {
+        ignore_right_px: ignore_right_px,
+        min_overlap: min_overlap,
+        max_shift_permille: 850,
+    })
+}

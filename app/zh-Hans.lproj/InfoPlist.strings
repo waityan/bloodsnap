@@ -1,0 +1,2 @@
+"NSScreenCaptureUsageDescription" = "BloodSnap 需要屏幕录制权限来截取你框选的区域、做 OCR 取字和滚动截屏。截图只在本机处理，不上传。";
+"NSAppleEventsUsageDescription" = "BloodSnap 滚动截屏时需要自动滚动页面。";

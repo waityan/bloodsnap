@@ -1,0 +1,1156 @@
+namespace bloodsnap
+
+// BloodSnap 主程序：事件循环 + 五件编排。
+// ObjC 集成层（native/bs_app.m）投递事件；贴图/OCR/滚动截屏在此编排，
+// 标注窗 UI 在集成层（annotate C 核心），框选/热键/设置窗在 capture 模块。
+
+extern service App {
+    fn init() -> i32 = "bs_app_init"
+    fn hotkey_status(action: i32) -> i32 = "bs_app_hotkey_status"
+    fn wait_event(mut a: i32, mut x: f64, mut y: f64, mut w: f64,
+                  mut h: f64, mut display_id: u32, mut scale: f64) -> i32 = "bs_app_wait_event"
+    fn show_overlay() -> bool = "bs_app_show_overlay"
+    fn capture_rect(display_id: u32, x: f64, y: f64, w: f64, h: f64,
+                    scale: f64) = "bs_app_capture_rect"
+    fn capture_fullscreen() = "bs_app_capture_fullscreen"
+    fn png_len() -> u64 = "bs_app_png_len"
+    fn take_png(mut buf: [u8]) -> u64 = "bs_app_take_png"
+    fn annotate(png: [u8], scale: f64) -> bool = "bs_app_annotate"
+    fn show_settings() = "bs_app_show_settings"
+    fn show_panel() = "bs_app_show_panel"
+    fn permission_status() -> i32 = "bs_app_permission_status"
+    fn request_permission(kind: i32) -> bool = "bs_app_request_permission"
+    fn toast(utf8: [u8]) = "bs_app_toast"
+    fn log(utf8: [u8]) = "bs_app_log"
+    fn png_from_rgba(px: [u8], w: i32, h: i32, mut buf: [u8]) -> u64 = "bs_app_png_from_rgba"
+    fn display_origin(display_id: u32, mut x: f64, mut y: f64) = "bs_app_display_origin"
+    fn escape_down() -> bool = "bs_app_escape_down"
+    fn pump_events() = "bs_app_pump_events"
+    fn long_begin() = "bs_app_long_begin"
+    fn long_end() = "bs_app_long_end"
+    fn long_prepare(x: f64, y: f64, w: f64, h: f64, exempt_url_rect: i32) -> i32 = "bs_app_long_prepare"
+    fn long_restore() -> i32 = "bs_app_long_restore"
+    fn cancel_requested() -> bool = "bs_app_cancel_requested"
+    fn sleep_ms(ms: i32) = "bs_app_sleep_ms"
+    fn now_ms() -> i64 = "bs_app_now_ms"
+    fn follow_show(x: f64, y: f64, w: f64, h: f64) = "bs_app_follow_show"
+    fn avoid_rect(x: f64, y: f64, w: f64, h: f64) = "bs_app_avoid_rect"
+    fn follow_hide() = "bs_app_follow_hide"
+    fn follow_update(height_px: i32) = "bs_app_follow_update"
+    fn follow_hint(utf8: [u8], warn: bool) = "bs_app_follow_hint"
+    fn follow_set_auto(running: bool) = "bs_app_follow_set_auto"
+    fn follow_poll() -> i32 = "bs_app_follow_poll"
+    fn key_down(keycode: i32) -> bool = "bs_app_key_down"
+    fn debug_dump_enabled() -> bool = "bs_app_debug_dump_enabled"
+    fn dump_frame(px: [u8], w: i32, h: i32, seq: i32, note: [u8]) = "bs_app_dump_frame"
+    fn selftest_evidence(dir: [u8]) -> i32 = "bs_app_selftest_evidence"
+    fn is_zh() -> bool = "bs_app_is_zh"
+}
+
+// 长截图捕获 shim（stitch/shim/ScrollCaptureShim.h）
+@repr(transparent)
+pub struct ScrollCtx {
+    priv raw: u64
+}
+
+extern service Shim {
+    fn permission_status() -> i32 = "scs_permission_status"
+    fn create(x: f64, y: f64, w: f64, h: f64) -> Option<ScrollCtx> = "scs_create"
+    fn destroy(ctx: ScrollCtx) = "scs_destroy"
+    fn backing_scale(ctx: ScrollCtx) -> f64 = "scs_backing_scale"
+    fn capture(ctx: ScrollCtx, mut out: [u8], mut w: u32, mut h: u32) -> i32 = "scs_capture"
+    fn scroll(ctx: ScrollCtx, dy_points: f64) -> i32 = "scs_scroll"
+    fn scroll2(ctx: ScrollCtx, dy: f64, unit: i32, flip: i32) -> i32 = "scs_scroll2"
+    fn natural_scrolling() -> i32 = "scs_natural_scrolling"
+    fn last_posted_delta() -> i32 = "scs_last_posted_delta"
+    fn cursor_pos(mut x: f64, mut y: f64) = "scs_cursor_pos"
+    fn warp_cursor(x: f64, y: f64) -> i32 = "scs_warp_cursor"
+}
+
+fn log_line(text: str) needs { App } {
+    App.log(std.bytes.of_str(text))
+}
+
+fn toast(text: str) needs { App } {
+    App.toast(std.bytes.of_str(text))
+}
+
+// 界面语言（2026-12-30 本地化）：系统首选语言 zh* 中文、其他英文，
+// BLOODSNAP_LANG=zh|en 可强制（native bs_i18n 判定）。
+fn t(move zh: str, move en: str) -> str needs { App } {
+    if App.is_zh() { zh } else { en }
+}
+
+// ===== 滚动截屏（手动跟拍默认 + 自动滚动可选，2026-12-30 用户定）=====
+// 交互：先选区域 -> 点滚动截屏 -> 用户自己滚动 -> 记录滚动的图 -> 拼图。
+// 跟拍态边框/工具条在 ObjC 层（bs_app_follow_*，rect 外不进抓帧，
+// nonactivating 不抢前台/鼠标）；本层 200ms 轮询抓帧、判定入拼。
+// 拼接核心接口（stitch.blood 现行）：make_stitcher / push(frame,hint)
+// -> PushResult{ok,shift,matched,overlap,ambiguous,ended} / finish()。
+// 现行接口无 offset/height 查询、无负 shift 报告：回滚高水位、小位移
+// 累积、滚太快判定由下方行签名位移估计桥接（锚帧=最后接受帧，
+// 高水位=已拼高度不回退）；容差对齐版若加 offset/状态查询，
+// 总岗集成时以其为准替换估计器。push 失败不毒化拼接器（锚帧保留），
+// 用户滚回重叠区后自动恢复对齐。
+
+struct ShiftEst {
+    shift: i64,
+    score: u64,
+}
+
+fn clone_bytes(frame: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(frame)
+    out
+}
+
+// 行签名：每行 8 段采样亮度均值量化 6bit 打包 u64（排除右侧滚动条）。
+// 容差匹配：段均值差总和 <=28 判行匹配，亚像素相位/hover 小变化不敏感。
+fn row_signatures(frame: [u8], w: u64, h: u64, ignore_right: u64) -> Vec<u64> {
+    let usable = w - ignore_right
+    let seg_w = usable / 8
+    let out: Vec<u64> = []
+    for r in 0..h {
+        let sig: u64 = 0
+        for seg in 0..8 {
+            let x0 = seg * seg_w
+            let x1 = if seg == 7 { usable } else { x0 + seg_w }
+            let sum: u64 = 0
+            let count: u64 = 0
+            let x = x0
+            while x < x1 {
+                let i = (r * w + x) * 4
+                let lum = (frame[i].to_u64() * 2 + frame[i + 1].to_u64() * 4
+                           + frame[i + 2].to_u64()) / 7
+                sum += lum
+                count += 1
+                x += 8
+            }
+            let mean = if count > 0 { sum / count } else { 0 }
+            sig += (mean / 4) << (seg * 6)
+        }
+        out.push(sig)
+    }
+    out
+}
+
+// 估计当前帧相对锚帧的垂直位移（正=向下滚了 shift 行新内容，
+// 负=回滚）。快速滚动（2026-12-30）：搜索放宽到 +-85% 帧高；
+// 速度预测窗（predicted +-20% 帧高）先行，命中即精修返回；
+// 窗内无可靠峰才全域搜索。粗评隔 4 行、隔段采样（4/8 段），
+// 精修隔 2 行全段——全域粗评成本约旧版（+-60%、隔2行全段）
+// 的 1/5，预测窗命中约 1/20，支撑 33ms 轮询。近最佳分内取
+// 离 predicted 最近者（周期内容消歧、偏好预测位移）。
+fn shift_score(anchor: [u64], cur: [u64], h: u64, shift: i64,
+               row_step: u64, seg_step: u64) -> u64 {
+    let tol: i64 = if seg_step >= 2 { 14 } else { 28 }
+    let matched: u64 = 0
+    let total: u64 = 0
+    let r: u64 = 0
+    while r < h {
+        let ra = r.to_i64() + shift
+        if ra >= 0 && ra < h.to_i64() {
+            total += 1
+            let a = anchor[ra.to_u64()]
+            let b = cur[r]
+            let diff: i64 = 0
+            let seg: u64 = 0
+            while seg < 8 {
+                let da = ((a >> (seg * 6)) & 63).to_i64()
+                let db = ((b >> (seg * 6)) & 63).to_i64()
+                diff += if da > db { da - db } else { db - da }
+                seg += seg_step
+            }
+            if diff <= tol {
+                matched += 1
+            }
+        }
+        r += row_step
+    }
+    if total > 0 { matched * 1000 / total } else { 0 }
+}
+
+fn search_shift_range(anchor: [u64], cur: [u64], h: u64,
+                      lo: i64, hi: i64, predicted: i64) -> ShiftEst {
+    let scores: Vec<u64> = []
+    let best: u64 = 0
+    let shift = lo
+    while shift <= hi {
+        let sc = shift_score(anchor, cur, h, shift, 4, 2)
+        scores.push(sc)
+        if sc > best {
+            best = sc
+        }
+        shift += 1
+    }
+    // 精修：最佳粗峰 +-3 内隔 2 行全段重评，近最佳取离预测最近
+    let coarse_best_shift = lo
+    let coarse_dist: i64 = 1000000000
+    let idx: u64 = 0
+    while idx < scores.len() {
+        if scores[idx] + 20 >= best {
+            let cand = lo + idx.to_i64()
+            let dist = if cand > predicted { cand - predicted } else { predicted - cand }
+            if dist < coarse_dist {
+                coarse_dist = dist
+                coarse_best_shift = cand
+            }
+        }
+        idx += 1
+    }
+    let chosen: i64 = coarse_best_shift
+    let chosen_score: u64 = 0
+    let chosen_dist: i64 = 1000000000
+    let fine_best: u64 = 0
+    let fine_scores: Vec<u64> = []
+    let d = coarse_best_shift - 3
+    while d <= coarse_best_shift + 3 {
+        let sc = shift_score(anchor, cur, h, d, 2, 1)
+        fine_scores.push(sc)
+        if sc > fine_best {
+            fine_best = sc
+        }
+        d += 1
+    }
+    let fi: u64 = 0
+    while fi < fine_scores.len() {
+        let sc = fine_scores[fi]
+        if sc + 20 >= fine_best {
+            let cand = coarse_best_shift - 3 + fi.to_i64()
+            let dist = if cand > predicted { cand - predicted } else { predicted - cand }
+            if dist < chosen_dist {
+                chosen_dist = dist
+                chosen = cand
+                chosen_score = sc
+            }
+        }
+        fi += 1
+    }
+    ShiftEst { shift: chosen, score: chosen_score }
+}
+
+fn estimate_shift(anchor: [u64], cur: [u64], h: u64, predicted: i64) -> ShiftEst {
+    let max_shift = (h * 85 / 100).to_i64()
+    if predicted != 0 {
+        let win = (h / 5).to_i64()
+        let lo = if predicted - win < -max_shift { -max_shift } else { predicted - win }
+        let hi = if predicted + win > max_shift { max_shift } else { predicted + win }
+        let est = search_shift_range(anchor, cur, h, lo, hi, predicted)
+        if est.score >= 650 {
+            return est
+        }
+    }
+    search_shift_range(anchor, cur, h, -max_shift, max_shift, predicted)
+}
+
+// 帧稳定判定：采样像素差超阈占比 <=0.8% 视为静止（动画时钟/光标闪烁
+// 等小变化不触发入拼）。
+fn frames_similar(a: [u8], b: [u8], w: u64, h: u64, ignore_right: u64) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u64 = 0
+    let total: u64 = 0
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x + ignore_right < w {
+            let i = (y * w + x) * 4
+            let dr = a[i].to_i64() - b[i].to_i64()
+            let dg = a[i + 1].to_i64() - b[i + 1].to_i64()
+            let db = a[i + 2].to_i64() - b[i + 2].to_i64()
+            let ar = if dr < 0 { -dr } else { dr }
+            let ag = if dg < 0 { -dg } else { dg }
+            let ab = if db < 0 { -db } else { db }
+            let m = if ar >= ag && ar >= ab { ar } else if ag >= ab { ag } else { ab }
+            if m > 18 {
+                diff += 1
+            }
+            total += 1
+            x += 8
+        }
+        y += 8
+    }
+    total > 0 && diff * 1000 <= total * 8
+}
+
+fn follow_hint(text: str, warn: bool) needs { App } {
+    App.follow_hint(std.bytes.of_str(text), warn)
+}
+
+// 完成出口：1 复制（默认）2 保存 3 贴图 4 标注，复用现有出口模式。
+fn long_exit(png: [u8], purpose: i64, scale: f64) -> bool
+    needs { App, capture.Capture, pin.Pin } {
+    if purpose == 2 {
+        let out = Vec.filled<u8>(1024, 0)
+        return capture.Capture.bs_png_save_to_file(png, Option.None, mut out)
+    }
+    if purpose == 3 {
+        return pin.Pin.create_image(png, -1.0, -1.0, 1.0 / scale) != 0
+    }
+    if purpose == 4 {
+        return App.annotate(png, scale)
+    }
+    capture.Capture.bs_png_copy_to_clipboard(png)
+}
+
+// 滚动截屏会话：manual_start=true 进跟拍态（框选/热键/面板/菜单/
+// URL mode=manual）；false 为 URL rect 默认自动（无人值守实测）。
+// 高度上限 30000px 自动完成；回车=完成复制，Esc=取消（自动中 Esc
+// 只停自动回跟拍，URL 自动 Esc 停并保留已拼复制）。
+fn long_capture(display_id: u32, x: f64, y: f64, w: f64, h: f64,
+                from_url_rect: bool, manual_start: bool)
+    needs { App, Shim, capture.Capture, pin.Pin } {
+    let perm = Shim.permission_status()
+    if perm % 2 == 0 {
+        App.request_permission(1)
+        log_line("long_capture blocked: no screen recording permission, requested")
+        return
+    }
+    if !manual_start && (perm / 2) % 2 == 0 {
+        App.request_permission(2)
+        log_line("long_capture blocked: no accessibility permission, requested")
+        return
+    }
+    let ox: f64 = 0.0
+    let oy: f64 = 0.0
+    App.display_origin(display_id, mut ox, mut oy)
+    let gx = x + ox
+    let gy = y + oy
+    let ctx = match Shim.create(gx, gy, w, h) {
+        Option.Some(c) => c
+        Option.None => {
+            toast(t("滚动截屏启动失败", "Scroll capture failed to start"))
+            return
+        }
+    }
+    let scale = Shim.backing_scale(ctx)
+    let ignore_right: u64 = if scale >= 2.0 { 32 } else { 16 }
+    // 自动步长 30% 视口高、封顶 240pt（重叠约 70% 内容区）
+    let step_points = if h * 0.3 > 240.0 { 240.0 } else { h * 0.3 }
+    let natural = Shim.natural_scrolling()
+    let dump_on = App.debug_dump_enabled()
+    // 清场：隐藏自家 floating 窗 + 激活目标 app（跟拍边框/工具条在
+    // rect 外，prepare 内豁免不隐藏）。手动模式不 warp、不抢鼠标。
+    let hidden = App.long_prepare(gx, gy, w, h, if from_url_rect { 1 } else { 0 })
+    if hidden < 0 {
+        App.long_restore()
+        Shim.destroy(ctx)
+        log_line("long_capture aborted: target app not frontmost (see long_prepare front_gate=abort)")
+        toast(t("请先点击要滚动截屏的窗口，再触发滚动截屏", "Click the window to scroll-capture first, then trigger scroll capture"))
+        return
+    }
+    App.long_begin()
+    App.avoid_rect(gx, gy, w, h)
+    if manual_start {
+        App.follow_show(gx, gy, w, h)
+    }
+    App.sleep_ms(180)
+    log_line("long_capture start mode=${if manual_start { "manual" } else { "auto" }} rect=${gx},${gy} ${w}x${h} scale=${scale} step=${step_points} natural=${natural} hidden_windows=${hidden} dump=${dump_on}")
+    // 首帧先探尺寸（buffer too small 回填 w/h），再建拼接器
+    let probe = Vec.filled<u8>(4, 0)
+    let pw: u32 = 0
+    let ph: u32 = 0
+    let prc = Shim.capture(ctx, mut probe, mut pw, mut ph)
+    if (prc != 0 && prc != 5) || pw == 0 || ph == 0 {
+        log_line("long_capture probe failed rc=${prc} ${pw}x${ph}")
+        App.follow_hide()
+        App.long_end()
+        Shim.destroy(ctx)
+        toast(t("滚动截屏抓帧失败（见日志）", "Scroll capture frame grab failed (see log)"))
+        return
+    }
+    let frame_w = pw.to_u64()
+    let frame_h = ph.to_u64()
+    let stitcher = stitch.make_stitcher(frame_w, frame_h, ignore_right)
+    let seq: i32 = 0
+    let first = Vec.filled<u8>(frame_w * frame_h * 4, 0)
+    let fw: u32 = 0
+    let fh: u32 = 0
+    let frc = Shim.capture(ctx, mut first, mut fw, mut fh)
+    if frc != 0 {
+        log_line("long_capture first frame failed rc=${frc}")
+        App.follow_hide()
+        App.long_end()
+        Shim.destroy(ctx)
+        toast(t("滚动截屏抓帧失败（见日志）", "Scroll capture frame grab failed (see log)"))
+        return
+    }
+    let r0 = stitcher.push(first, -1)
+    let appended: u64 = frame_h
+    let anchor_buf = clone_bytes(first)
+    let anchor_sig = row_signatures(first, frame_w, frame_h, ignore_right)
+    let last_poll = clone_bytes(first)
+    let have_last = true
+    if dump_on {
+        App.dump_frame(first, frame_w.to_i32(), frame_h.to_i32(), seq,
+                       std.bytes.of_str("mode=first ok=${r0.ok} appended=${appended}"))
+    }
+    seq += 1
+    if manual_start {
+        App.follow_update(appended.to_i32())
+    }
+    // 会话状态
+    let outcome: i64 = 0
+    // 0 未定 1 复制 2 保存 3 贴图 4 标注 9 取消丢弃
+    let reason: i64 = 0
+    // 0 正常完成 1 高度上限 2 自动滚到底 3 目标未滚动 4 对齐失败
+    // 5 停止保留 6 抓帧中断
+    let auto_pending = !manual_start
+    let prev_est: i64 = 0
+    let warn_streak: u64 = 0
+    let pending_retry = false
+    let capture_fail_streak: u64 = 0
+    let hint_state: i64 = 0
+    // 0 引导 1 滚太快 2 回滚 3 自动中 4 已到底 5 未滚动 6 自动对齐失败
+    // 7 缺辅助功能授权
+    let esc_prev = App.key_down(53)
+    let ret_prev = App.key_down(36)
+    // 快速滚动状态：速度预测（每轮询位移 EMA）/ 环形签名缓冲
+    // （最近 8 帧签名，断档链式对齐）/ 断档分段（已封段像素）/
+    // 轮询计时（抓帧+估计 ms，日志报 CPU 成本）
+    let vel_ema: i64 = 0
+    let prev_obs: i64 = 0
+    let sig_ring: Vec<Vec<u64>> = []
+    let segments: Vec<Vec<u8>> = []
+    let seg_heights: Vec<u64> = []
+    let seg_total: u64 = 0
+    let static_streak: u64 = 0
+    let poll_count: u64 = 0
+    let poll_ms_total: i64 = 0
+    let poll_ms_max: i64 = 0
+    for _session in 0..1000000 {
+        if outcome != 0 {
+            break
+        }
+        if auto_pending {
+            auto_pending = false
+            // ===== 自动滚动子循环（容差对齐版接口同 push/hint）=====
+            // 失败/到底/未滚动：手动会话停回跟拍保留已拼；
+            // URL 自动会话直接完成出口。Esc/停止自动回跟拍不丢弃。
+            if Shim.permission_status() / 2 % 2 == 0 {
+                App.request_permission(2)
+                if manual_start {
+                    hint_state = 7
+                    follow_hint(t("自动滚动需要辅助功能授权，可先手动滚动", "Auto-scroll needs Accessibility permission; scroll manually for now"), true)
+                    continue
+                }
+                outcome = 9
+                break
+            }
+            toast(t("自动滚动中，请勿动鼠标", "Auto-scrolling, please do not move the mouse"))
+            if manual_start {
+                App.follow_set_auto(true)
+                hint_state = 3
+                follow_hint(t("自动滚动中，请勿动鼠标（Esc 停自动回跟拍）", "Auto-scrolling — do not move the mouse (Esc stops auto-scroll)"), false)
+            }
+            let auto_cur_x: f64 = 0.0
+            let auto_cur_y: f64 = 0.0
+            Shim.cursor_pos(mut auto_cur_x, mut auto_cur_y)
+            Shim.warp_cursor(gx + w / 2.0, gy + h / 2.0)
+            let moved = false
+            let zero_streak: u64 = 0
+            let ended_count: u64 = 0
+            let align_retries: u64 = 0
+            let retry_pending = false
+            let base_hint: i64 = 0
+            let base_dy: f64 = 0.0
+            let base_unit: i32 = 0
+            let base_flip: i32 = 0
+            let auto_stop: i64 = 0
+            // 0 跑满 1 到底 2 未滚动 3 对齐失败 4 用户停 5 注入/抓帧失败
+            for iter in 0..200 {
+                App.pump_events()
+                let act = if manual_start { App.follow_poll() } else { 0 }
+                let esc_now = App.key_down(53)
+                let esc_edge = esc_now && !esc_prev
+                esc_prev = esc_now
+                if act == 3 || esc_edge || App.cancel_requested() {
+                    auto_stop = 4
+                    log_line("long auto stopped by user iter=${iter} act=${act} esc=${esc_edge}")
+                    break
+                }
+                if act == 2 {
+                    outcome = 9
+                    auto_stop = 4
+                    break
+                }
+                if act == 1 || act == 4 || act == 5 || act == 6 {
+                    outcome = act.to_i64()
+                    auto_stop = 4
+                    break
+                }
+                // 注入决策：重试动作 / 零位移策略阶梯 / 正常步
+                let hint: i64 = 0
+                let dy: f64 = step_points
+                let unit: i32 = 0
+                let flip: i32 = 0
+                let inject = true
+                if retry_pending {
+                    retry_pending = false
+                    if align_retries == 1 {
+                        inject = false
+                        hint = base_hint
+                        log_line("long retry action=settle wait_ms=700 hint=${hint}")
+                        App.sleep_ms(700)
+                    } else {
+                        dy = if align_retries == 2 { base_dy / 2.0 } else { base_dy / 4.0 }
+                        unit = base_unit
+                        flip = if base_flip == 0 { 1 } else { 0 }
+                        hint = if align_retries == 2 { base_hint / 2 } else { base_hint / 4 }
+                        log_line("long retry action=rollback retry=${align_retries} back_dy=${dy} unit=${unit} flip=${flip} hint=${hint}")
+                    }
+                } else {
+                    // 0 pixel 正常向 / 1 pixel 反向 / 2 line 正常向 /
+                    // 3 line 反向 / 4 pixel 小步正常向
+                    let strategy: i64 = if moved { 0 } else { zero_streak.to_i64() }
+                    if strategy == 1 {
+                        flip = 1
+                    } else if strategy == 2 {
+                        unit = 1
+                        dy = 10.0
+                    } else if strategy == 3 {
+                        unit = 1
+                        dy = 10.0
+                        flip = 1
+                    } else if strategy == 4 {
+                        dy = h * 0.15
+                    }
+                    hint = if unit == 1 {
+                        (dy * 30.0 * scale + 0.5).to_i64()
+                    } else {
+                        (dy * scale + 0.5).to_i64()
+                    }
+                }
+                if inject {
+                    let src = Shim.scroll2(ctx, dy, unit, flip)
+                    if src != 0 {
+                        log_line("long auto scroll failed rc=${src} iter=${iter}")
+                        auto_stop = 5
+                        break
+                    }
+                    // 停稳 550ms：平滑滚动/惯性动画中间态行像素对不上
+                    App.sleep_ms(550)
+                }
+                let buf = Vec.filled<u8>(frame_w * frame_h * 4, 0)
+                let cw: u32 = 0
+                let ch: u32 = 0
+                let rc = Shim.capture(ctx, mut buf, mut cw, mut ch)
+                if rc != 0 {
+                    log_line("long auto capture failed rc=${rc} iter=${iter}")
+                    auto_stop = 5
+                    break
+                }
+                let r = stitcher.push(buf, hint)
+                let mx: f64 = 0.0
+                let my: f64 = 0.0
+                Shim.cursor_pos(mut mx, mut my)
+                log_line("long auto iter=${iter} ok=${r.ok} shift=${r.shift} matched=${r.matched}/${r.overlap} ended=${r.ended} retry=${align_retries} step=${step_points} unit=${unit} dy=${dy} flip=${flip} hint=${hint} posted=${Shim.last_posted_delta()} cursor=${mx},${my} appended=${appended}")
+                if dump_on {
+                    App.dump_frame(buf, frame_w.to_i32(), frame_h.to_i32(), seq,
+                        std.bytes.of_str("mode=auto iter=${iter} ok=${r.ok} shift=${r.shift} matched=${r.matched}/${r.overlap} ended=${r.ended} hint=${hint}"))
+                }
+                seq += 1
+                if !r.ok {
+                    if align_retries >= 3 {
+                        auto_stop = 3
+                        log_line("long auto alignment failed after 3 retries iter=${iter} matched=${r.matched}/${r.overlap}")
+                        break
+                    }
+                    if align_retries == 0 {
+                        base_hint = hint
+                        base_dy = dy
+                        base_unit = unit
+                        base_flip = flip
+                    }
+                    align_retries += 1
+                    retry_pending = true
+                    continue
+                }
+                if align_retries > 0 {
+                    if r.shift > 0 {
+                        let floor_step = h * 0.08
+                        step_points = if step_points / 2.0 > floor_step {
+                            step_points / 2.0
+                        } else {
+                            floor_step
+                        }
+                        log_line("long auto retry succeeded, step reduced to ${step_points}")
+                    }
+                    align_retries = 0
+                }
+                if r.shift > 0 {
+                    moved = true
+                    zero_streak = 0
+                    appended += r.shift
+                    anchor_buf = clone_bytes(buf)
+                    if manual_start {
+                        App.follow_update(appended.to_i32())
+                    }
+                    if appended >= 30000 {
+                        outcome = 1
+                        reason = 1
+                        auto_stop = 4
+                        break
+                    }
+                } else {
+                    zero_streak += 1
+                }
+                if moved && r.ended {
+                    ended_count += 1
+                    if ended_count >= 2 {
+                        auto_stop = 1
+                        break
+                    }
+                } else {
+                    ended_count = 0
+                }
+                if !moved && zero_streak >= 5 {
+                    auto_stop = 2
+                    log_line("long auto target did not scroll after 5 strategies iter=${iter}")
+                    break
+                }
+            }
+            Shim.warp_cursor(auto_cur_x, auto_cur_y)
+            if manual_start {
+                App.follow_set_auto(false)
+                // 回跟拍：锚帧签名/轮询基线与自动结束位置对齐
+                anchor_sig = row_signatures(anchor_buf, frame_w, frame_h, ignore_right)
+                last_poll = clone_bytes(anchor_buf)
+                have_last = true
+                prev_est = 0
+                warn_streak = 0
+                pending_retry = false
+                esc_prev = App.key_down(53)
+                ret_prev = App.key_down(36)
+                vel_ema = 0
+                prev_obs = 0
+            }
+            log_line("long auto done stop=${auto_stop} appended=${appended} outcome=${outcome}")
+            if outcome != 0 {
+                break
+            }
+            if manual_start {
+                if auto_stop == 1 {
+                    hint_state = 4
+                    follow_hint(t("已滚到底，可点完成，或继续手动滚动", "Reached the bottom — click Done, or keep scrolling manually"), false)
+                } else if auto_stop == 2 {
+                    hint_state = 5
+                    follow_hint(t("目标窗口未滚动：把鼠标停在目标内容上手动滚动，或点完成", "Target did not scroll: hover the content and scroll manually, or click Done"), true)
+                } else if auto_stop == 3 {
+                    hint_state = 6
+                    follow_hint(t("自动对齐失败，已保留已拼，可手动慢滚补齐", "Auto-align failed; stitched part kept — scroll slowly to fill in"), true)
+                } else {
+                    hint_state = 0
+                    follow_hint(t("在选区内滚动，点完成复制（回车同）一步到位，或保存/贴图/标注，Esc=取消", "Scroll in the region, then Done: Copy (Enter) — or Save/Pin/Annotate. Esc cancels"), false)
+                }
+                continue
+            }
+            // URL 自动：直接完成出口（保留已拼）
+            outcome = 1
+            reason = if auto_stop == 1 {
+                2
+            } else if auto_stop == 2 {
+                3
+            } else if auto_stop == 3 {
+                4
+            } else if auto_stop == 5 {
+                6
+            } else {
+                5
+            }
+            break
+        }
+        // ===== 手动跟拍轮询（33ms，静止降频 90ms）=====
+        App.pump_events()
+        let act = App.follow_poll()
+        let esc_now = App.key_down(53)
+        let esc_edge = esc_now && !esc_prev
+        esc_prev = esc_now
+        let ret_now = App.key_down(36)
+        let ret_edge = ret_now && !ret_prev
+        ret_prev = ret_now
+        if act == 2 || esc_edge || App.cancel_requested() {
+            outcome = 9
+            log_line("long manual cancelled act=${act} esc=${esc_edge} appended=${appended}")
+            break
+        }
+        if act == 1 || act == 4 || act == 5 || act == 6 {
+            // 工具条 tag -> 出口 outcome: 1完成复制 4保存->2 5贴图->3
+            // 6标注->4（一步到位，无完成后的第二步出口行）
+            outcome = if act == 1 {
+                1
+            } else if act == 4 {
+                2
+            } else if act == 5 {
+                3
+            } else {
+                4
+            }
+            log_line("long manual finish act=${act} outcome=${outcome} appended=${appended}")
+            break
+        }
+        if ret_edge {
+            outcome = 1
+            log_line("long manual finish by return appended=${appended}")
+            break
+        }
+        if act == 3 {
+            auto_pending = true
+            continue
+        }
+        let poll_t0 = App.now_ms()
+        let buf = Vec.filled<u8>(frame_w * frame_h * 4, 0)
+        let cw: u32 = 0
+        let ch: u32 = 0
+        let rc = Shim.capture(ctx, mut buf, mut cw, mut ch)
+        if rc != 0 {
+            capture_fail_streak += 1
+            log_line("long manual capture failed rc=${rc} streak=${capture_fail_streak}")
+            if capture_fail_streak >= 45 {
+                outcome = 1
+                reason = 6
+                break
+            }
+            App.sleep_ms(100)
+            continue
+        }
+        capture_fail_streak = 0
+        let similar_last = have_last
+            && frames_similar(buf, last_poll, frame_w, frame_h, ignore_right)
+        let note = "mode=manual stable=${similar_last} appended=${appended}"
+        if !similar_last || pending_retry {
+            let sig = row_signatures(buf, frame_w, frame_h, ignore_right)
+            let predicted = prev_obs + vel_ema
+            let est = estimate_shift(anchor_sig, sig, frame_h, predicted)
+            // 断档链式恢复：直达锚帧无重叠时，经环形缓冲里最近
+            // 的中间帧逐跳对齐（每跳位移小得多），总位移作 hint
+            // 交拼接器复核；运动中模糊帧不对齐只丢弃，锚与缓冲保留。
+            if est.score < 550 && sig_ring.len() > 0 {
+                let ri = sig_ring.len()
+                while ri > 0 {
+                    ri -= 1
+                    let hop = estimate_shift(sig_ring[ri], sig, frame_h, 0)
+                    if hop.score >= 550 {
+                        let total = hop.shift
+                        let ref_sig = sig_ring[ri]
+                        let rj = ri
+                        let chain_ok = false
+                        while rj > 0 {
+                            rj -= 1
+                            let hop2 = estimate_shift(sig_ring[rj], ref_sig, frame_h, 0)
+                            if hop2.score < 550 {
+                                break
+                            }
+                            total += hop2.shift
+                            ref_sig = sig_ring[rj]
+                        }
+                        let hop0 = estimate_shift(anchor_sig, ref_sig, frame_h, 0)
+                        if hop0.score >= 550 {
+                            total += hop0.shift
+                            chain_ok = true
+                        }
+                        if chain_ok {
+                            log_line("long manual chain-recover via ring[${ri}] total_shift=${total} direct_score=${est.score}")
+                            est = ShiftEst { shift: total, score: hop.score }
+                            break
+                        }
+                    }
+                }
+            }
+            // 入环形缓冲（签名仅 frame_h 个 u64，克隆便宜）
+            sig_ring.push(sig.clone())
+            if sig_ring.len() > 8 {
+                let kept: Vec<Vec<u64>> = []
+                for ki in 1..sig_ring.len() {
+                    kept.push(sig_ring[ki].clone())
+                }
+                sig_ring = kept
+            }
+            if est.score >= 550 {
+                let inst_vel = est.shift - prev_obs
+                vel_ema = (vel_ema * 2 + inst_vel) / 3
+                prev_obs = est.shift
+            }
+            note = "mode=manual stable=${similar_last} est=${est.shift} score=${est.score} appended=${appended}"
+            if est.score < 550 {
+                if frames_similar(buf, anchor_buf, frame_w, frame_h, ignore_right) {
+                    // 与锚帧基本相同（hover/动画小变化），不入拼不警告
+                    pending_retry = false
+                    warn_streak = 0
+                } else {
+                    // 无可靠重叠：锚帧与环形缓冲保留，链式恢复
+                    // 每轮重试；用户滚回重叠区自动恢复。稳定帧
+                    // 持续 ~1.5s 仍对不齐（跳过整屏）则封段续拼：
+                    // 已拼不丢，新段以当前帧为锚，段间加分隔行。
+                    warn_streak += 1
+                    pending_retry = !similar_last
+                    if (warn_streak >= 2 || similar_last) && hint_state != 1 {
+                        hint_state = 1
+                        follow_hint(t("滚动太快，正在尝试恢复对齐；停下或向上滚回一点可恢复", "Scrolling too fast, recovering alignment; pause or scroll back a little"), true)
+                    }
+                    if warn_streak == 1 || warn_streak % 30 == 0 {
+                        log_line("long manual no-overlap est=${est.shift} score=${est.score} warn_streak=${warn_streak} appended=${appended}")
+                    }
+                    if similar_last && warn_streak >= 45 && appended > frame_h
+                        && segments.len() < 8 {
+                        let flushed = stitcher.accept_pending()
+                        let seg = move stitcher.finish()
+                        segments.push(seg.pixels)
+                        seg_heights.push(seg.height)
+                        seg_total += seg.height + 8
+                        stitcher = stitch.make_stitcher(frame_w, frame_h, ignore_right)
+                        let rseg = stitcher.push(buf, -1)
+                        appended = seg_total + frame_h
+                        anchor_buf = clone_bytes(buf)
+                        anchor_sig = sig
+                        prev_est = 0
+                        prev_obs = 0
+                        vel_ema = 0
+                        warn_streak = 0
+                        pending_retry = false
+                        hint_state = 0
+                        App.follow_update(appended.to_i32())
+                        follow_hint(t("已跳过一段无法对齐的内容，从当前位置续拼（中间有分隔线）", "Skipped a section that would not align; continuing here (separator line added)"), true)
+                        log_line("long manual segment-reanchor seg_height=${seg.height} segments=${segments.len()} appended=${appended} flushed_ok=${flushed.ok} rseg_ok=${rseg.ok}")
+                    }
+                }
+            } else if est.shift >= 8 {
+                let r = stitcher.push(buf, est.shift)
+                note = "mode=manual est=${est.shift} score=${est.score} ok=${r.ok} shift=${r.shift} matched=${r.matched}/${r.overlap} ended=${r.ended}"
+                log_line("long manual push est=${est.shift} score=${est.score} ok=${r.ok} shift=${r.shift} matched=${r.matched}/${r.overlap} appended=${appended}")
+                if r.ok {
+                    appended += r.shift
+                    anchor_buf = clone_bytes(buf)
+                    anchor_sig = sig
+                    prev_est = 0
+                    prev_obs = 0
+                    warn_streak = 0
+                    pending_retry = false
+                    App.follow_update(appended.to_i32())
+                    if hint_state == 1 || hint_state == 2 {
+                        hint_state = 0
+                        follow_hint(t("在选区内滚动，点完成复制（回车同）一步到位，或保存/贴图/标注，Esc=取消", "Scroll in the region, then Done: Copy (Enter) — or Save/Pin/Annotate. Esc cancels"), false)
+                    }
+                    if appended >= 30000 {
+                        outcome = 1
+                        reason = 1
+                    }
+                } else {
+                    warn_streak += 1
+                    pending_retry = !similar_last
+                    if (warn_streak >= 2 || similar_last) && hint_state != 1 {
+                        hint_state = 1
+                        follow_hint(t("滚动太快，正在尝试恢复对齐；停下或向上滚回一点可恢复", "Scrolling too fast, recovering alignment; pause or scroll back a little"), true)
+                    }
+                }
+            } else if est.shift <= -8 {
+                // 回滚：只移视口标记，已拼高水位不回退、不删行；
+                // 再向下超过锚帧位置（est>=8）才继续追加。
+                prev_est = est.shift
+                pending_retry = false
+                warn_streak = 0
+                if hint_state != 2 {
+                    hint_state = 2
+                    follow_hint(t("已向上回滚，继续向下滚超过已拼位置即可继续拼接", "Scrolled back up; scroll down past the stitched point to continue"), false)
+                }
+                log_line("long manual rollback est=${est.shift} score=${est.score} appended=${appended}")
+            } else {
+                // 小位移（<8px）累积等待：锚帧不动，下帧位移变大再入拼
+                prev_est = est.shift
+                pending_retry = false
+                warn_streak = 0
+                if hint_state == 1 || hint_state == 2 {
+                    hint_state = 0
+                    follow_hint(t("在选区内滚动，点完成复制（回车同）一步到位，或保存/贴图/标注，Esc=取消", "Scroll in the region, then Done: Copy (Enter) — or Save/Pin/Annotate. Esc cancels"), false)
+                }
+            }
+            last_poll = clone_bytes(buf)
+            have_last = true
+        }
+        if dump_on {
+            App.dump_frame(buf, frame_w.to_i32(), frame_h.to_i32(), seq,
+                           std.bytes.of_str(note))
+        }
+        seq += 1
+        poll_count += 1
+        let poll_ms = App.now_ms() - poll_t0
+        poll_ms_total += poll_ms
+        if poll_ms > poll_ms_max {
+            poll_ms_max = poll_ms
+        }
+        if poll_count % 100 == 0 {
+            log_line("long manual poll stats count=${poll_count} avg_ms=${poll_ms_total / poll_count.to_i64()} max_ms=${poll_ms_max} appended=${appended}")
+        }
+        if outcome != 0 {
+            break
+        }
+        if similar_last && !pending_retry {
+            static_streak += 1
+        } else {
+            static_streak = 0
+        }
+        // 33ms 轮询（抓帧+估计实测见 poll stats）；静止 15 轮后
+        // 降频 90ms 省 CPU，用户一滚 similar_last 即变回 33ms。
+        App.sleep_ms(if static_streak > 15 { 90 } else { 33 })
+    }
+    App.follow_hide()
+    App.long_end()
+    let restored = App.long_restore()
+    Shim.destroy(ctx)
+    if outcome == 9 {
+        log_line("long_capture discarded appended=${appended} restored_windows=${restored}")
+        toast(t("已取消滚动截屏", "Scroll capture cancelled"))
+        return
+    }
+    let flushed_final = stitcher.accept_pending()
+    let done = move stitcher.finish()
+    if poll_count > 0 {
+        log_line("long manual poll final count=${poll_count} avg_ms=${poll_ms_total / poll_count.to_i64()} max_ms=${poll_ms_max} segments=${segments.len()} flushed_ok=${flushed_final.ok}")
+    }
+    let final_pixels = done.pixels
+    let final_height = done.height
+    if segments.len() > 0 {
+        // 断档分段拼接：段 + 8px 红色分隔行 + 当前段
+        final_height = seg_total + done.height
+        let all = Vec.filled<u8>(done.width * final_height * 4, 0)
+        let dst: u64 = 0
+        for si in 0..segments.len() {
+            let seg = segments[si]
+            for i in 0..seg.len() {
+                all[dst + i] = seg[i]
+            }
+            dst += seg.len()
+            let sep_rows: u64 = 8
+            for r in 0..sep_rows {
+                for x in 0..done.width {
+                    let i = dst + (r * done.width + x) * 4
+                    all[i] = 220
+                    all[i + 1] = 40
+                    all[i + 2] = 40
+                    all[i + 3] = 255
+                }
+            }
+            dst += sep_rows * done.width * 4
+        }
+        for i in 0..final_pixels.len() {
+            all[dst + i] = final_pixels[i]
+        }
+        final_pixels = all
+    }
+    log_line("long_capture done size=${done.width}x${final_height} top=${done.top} bottom=${done.bottom} outcome=${outcome} reason=${reason} appended=${appended} restored_windows=${restored}")
+    if final_height == 0 {
+        toast(t("滚动截屏失败（见日志）", "Scroll capture failed (see log)"))
+        return
+    }
+    let cap = done.width * final_height * 4 + 65536
+    let png_buf = Vec.filled<u8>(cap, 0)
+    let n = App.png_from_rgba(final_pixels, done.width.to_i32(),
+                              final_height.to_i32(), mut png_buf)
+    if n == 0 {
+        toast(t("滚动截屏编码 PNG 失败", "Scroll capture PNG encoding failed"))
+        return
+    }
+    let png = png_buf.slice(0, n)
+    let exit_ok = long_exit(png, outcome, scale)
+    let exit_text = if outcome == 2 {
+        t("已保存到保存目录", "Saved to the save folder")
+    } else if outcome == 3 {
+        t("已贴图", "Pinned")
+    } else if outcome == 4 {
+        t("已打开标注窗", "Annotation window opened")
+    } else {
+        t("已复制到剪贴板", "Copied to clipboard")
+    }
+    if !exit_ok {
+        toast(t("滚动截屏完成 ${done.width}×${final_height}，但出口失败（outcome=${outcome}）", "Scroll capture done ${done.width}×${final_height}, but output failed (outcome=${outcome})"))
+    } else if reason == 1 {
+        toast(t("已达高度上限 30000px，自动完成 ${done.width}×${final_height}，${exit_text}", "Height limit 30000px reached, finished ${done.width}×${final_height}, ${exit_text}"))
+    } else if reason == 3 {
+        toast(t("目标窗口未滚动：已换方向/单位重试 5 次仍无位移，已保留 ${done.width}×${final_height}，${exit_text}（把鼠标停在目标内容上重试）", "Target window did not scroll after 5 retries; kept ${done.width}×${final_height}, ${exit_text} (hover the content and retry)"))
+    } else if reason == 4 {
+        toast(t("滚动截屏对齐失败（已自动小步重试 3 次），已保留 ${done.width}×${final_height}，${exit_text}（减小滚动区域重试）", "Scroll capture alignment failed after 3 retries; kept ${done.width}×${final_height}, ${exit_text} (try a smaller region)"))
+    } else if reason == 5 {
+        toast(t("滚动截屏已停止，已拼 ${done.width}×${final_height}，${exit_text}", "Scroll capture stopped, stitched ${done.width}×${final_height}, ${exit_text}"))
+    } else if reason == 6 {
+        toast(t("滚动截屏抓帧中断，已保留 ${done.width}×${final_height}，${exit_text}", "Scroll capture interrupted; kept ${done.width}×${final_height}, ${exit_text}"))
+    } else {
+        toast(t("滚动截屏完成 ${done.width}×${final_height}，${exit_text}", "Scroll capture done ${done.width}×${final_height}, ${exit_text}"))
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    provide { App, Shim, capture.Capture, pin.Pin, annotate.Ann, bsocr.Native } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--version" {
+            std.sys.Stdio.write_out("BloodSnap 0.3.0 (Blood 0.0.26)\n")?
+            return 0
+        }
+        let registered = App.init()
+        log_line("main start registered=${registered}/5")
+        let warm = bsocr.warm_up()
+        log_line("ocr warm_up status=${warm.status} elapsed_ms=${warm.elapsed_ms}")
+        if args.len() > 0 && args[0] == "--selftest" {
+            let dir = if args.len() > 1 { args[1] } else { "/tmp/bloodsnap-evidence" }
+            let mask = App.selftest_evidence(std.bytes.of_str(dir))
+            let tcc = App.permission_status()
+            std.sys.Stdio.write_out(
+                "selftest registered=${registered}/5 evidence_mask=${mask} tcc_screen=${tcc % 2} tcc_ax=${(tcc / 2) % 2} dir=${dir}\n")?
+            return if registered == 5 && mask == 31 { 0 } else { 1 }
+        }
+        if args.len() > 0 && args[0] == "--panel" {
+            App.show_panel()
+        }
+        // mode: 0 普通框选 / 1 OCR 直达 / 2 滚动截屏直达（跟拍）
+        let mode: i64 = 0
+        // purpose: 1 复制 2 保存 3 贴图 4 标注 5 OCR
+        let purpose: i64 = 0
+        let pending_scale: f64 = 2.0
+        for _tick in 0..2147483647 {
+            let a: i32 = 0
+            let x: f64 = 0.0
+            let y: f64 = 0.0
+            let w: f64 = 0.0
+            let h: f64 = 0.0
+            let display_id: u32 = 0
+            let scale: f64 = 1.0
+            let code = App.wait_event(mut a, mut x, mut y, mut w, mut h,
+                                      mut display_id, mut scale)
+            if code == 1 || (code == 5 && a >= 0 && a <= 4) {
+                // 热键 / 菜单五动作
+                if a == 0 {
+                    mode = 0
+                    if !App.show_overlay() {
+                        log_line("show_overlay rejected action=0 reason=not_visible")
+                        toast(t("框选浮层打开失败，请再按一次快捷键", "Region overlay failed to open; press the hotkey again"))
+                    }
+                } else if a == 1 {
+                    purpose = 1
+                    pending_scale = 2.0
+                    App.capture_fullscreen()
+                } else if a == 2 {
+                    let id = pin.Pin.create_from_clipboard(-1.0, -1.0, 0.5)
+                    if id == 0 {
+                        toast(t("剪贴板里没有图片，无法贴图", "No image on the clipboard to pin"))
+                    }
+                    log_line("pin from clipboard id=${id}")
+                } else if a == 3 {
+                    mode = 1
+                    if !App.show_overlay() {
+                        log_line("show_overlay rejected action=3 reason=not_visible")
+                        toast(t("框选浮层打开失败，请再按一次快捷键", "Region overlay failed to open; press the hotkey again"))
+                    }
+                } else if a == 4 {
+                    mode = 2
+                    if !App.show_overlay() {
+                        log_line("show_overlay rejected action=4 reason=not_visible")
+                        toast(t("框选浮层打开失败，请再按一次快捷键", "Region overlay failed to open; press the hotkey again"))
+                    }
+                }
+            } else if code == 5 {
+                if a == 5 {
+                    App.show_settings()
+                } else if a == 6 {
+                    log_line("quit from menu")
+                    return 0
+                } else if a == 7 {
+                    let closed = pin.Pin.close_all()
+                    toast(t("已关闭 ${closed} 张贴图", "Closed ${closed} pinned images"))
+                } else if a == 8 {
+                    toast(t("BloodSnap 0.3.0 小截图工具：框选/贴图/OCR/标注/滚动截屏，快捷键可在设置里改", "BloodSnap 0.3.0 screenshot tool: region/pin/OCR/annotate/scroll capture; hotkeys in Settings"))
+                }
+            } else if code == 2 {
+                // 框选浮层结果 a=BS_OVERLAY_*
+                if a == 6 {
+                    mode = 0
+                } else if mode == 2 || a == 5 {
+                    mode = 0
+                    // 框选确认后进手动跟拍，不直接自动滚
+                    long_capture(display_id, x, y, w, h, false, true)
+                } else {
+                    pending_scale = scale
+                    if mode == 1 || a == 4 {
+                        purpose = 5
+                    } else if a == 0 {
+                        purpose = 1
+                    } else if a == 1 {
+                        purpose = 2
+                    } else if a == 2 {
+                        purpose = 3
+                    } else if a == 3 {
+                        purpose = 4
+                    }
+                    mode = 0
+                    App.capture_rect(display_id, x, y, w, h, scale)
+                }
+            } else if code == 3 {
+                // PNG_READY
+                let len = App.png_len()
+                let buf = Vec.filled<u8>(len, 0)
+                let got = App.take_png(mut buf)
+                if got == 0 {
+                    toast(t("截图数据丢失", "Screenshot data lost"))
+                } else if purpose == 1 {
+                    let ok = capture.Capture.bs_png_copy_to_clipboard(buf)
+                    toast(if ok { t("已复制到剪贴板", "Copied to clipboard") } else { t("复制失败", "Copy failed") })
+                } else if purpose == 2 {
+                    let out = Vec.filled<u8>(1024, 0)
+                    let ok = capture.Capture.bs_png_save_to_file(
+                        buf, Option.None, mut out)
+                    toast(if ok { t("已保存到保存目录", "Saved to the save folder") } else { t("保存失败", "Save failed") })
+                } else if purpose == 3 {
+                    let id = pin.Pin.create_image(buf, -1.0, -1.0,
+                                                  1.0 / pending_scale)
+                    if id == 0 {
+                        toast(t("贴图失败", "Pin failed"))
+                    }
+                    log_line("pin from capture id=${id}")
+                } else if purpose == 4 {
+                    let ok = App.annotate(buf, pending_scale)
+                    if !ok {
+                        toast(t("标注窗已打开", "Annotation window is already open"))
+                    }
+                } else if purpose == 5 {
+                    let outcome = bsocr.recognize_image(buf)
+                    log_line("ocr status=${outcome.status} conf=${outcome.confidence_milli} lines=${outcome.observations} ms=${outcome.elapsed_ms} chars=${outcome.text.len()}")
+                    if outcome.status != 0 {
+                        toast(t("OCR 识别失败（status=${outcome.status}）", "OCR failed (status=${outcome.status})"))
+                    } else if outcome.text.is_empty() {
+                        toast(t("OCR 未识别到文字", "OCR found no text"))
+                    } else {
+                        let copied = bsocr.copy_to_clipboard(outcome.text)
+                        if copied {
+                            toast(t("已复制识别文字：${outcome.text}", "Copied OCR text: ${outcome.text}"))
+                        } else {
+                            toast(t("识别完成但复制失败：${outcome.text}", "OCR done but copy failed: ${outcome.text}"))
+                        }
+                    }
+                }
+                purpose = 0
+            } else if code == 4 {
+                toast(t("截图失败：若首次使用，请在系统设置→隐私与安全性→屏幕录制勾选 BloodSnap 后重试", "Capture failed: if first use, enable BloodSnap in System Settings > Privacy & Security > Screen Recording, then retry"))
+                purpose = 0
+                mode = 0
+            } else if code == 6 {
+                log_line("annotate closed exit=${a}")
+            } else if code == 8 {
+                // URL 带 rect 直达：a=动作*16+purpose，rect 已换算显示器内
+                let action = a / 16
+                purpose = (a % 16).to_i64()
+                mode = 0
+                log_line("url rect action=${action} purpose=${purpose} rect=${x},${y} ${w}x${h} disp=${display_id} scale=${scale}")
+                if action == 4 {
+                    // URL rect 默认自动（实测用）；mode=manual 编码 purpose=2
+                    let manual = purpose == 2
+                    purpose = 0
+                    // URL rect 路径：置前门豁免兜底（prepare 先激活目标 app）
+                    long_capture(display_id, x, y, w, h, true, manual)
+                } else {
+                    pending_scale = scale
+                    App.capture_rect(display_id, x, y, w, h, scale)
+                }
+            }
+        }
+        0
+    }
+}

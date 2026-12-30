@@ -1,0 +1,51 @@
+// pin.blood — Blood binding for the pin-to-top module.
+// STATUS: written against the documented extern-service FFI pattern
+// (useblood.dev "Calling C from Blood", 2026-12-25; anomalyco/blood
+// issues showing package.blood ffi blocks on blood 0.0.23), but NOT yet
+// compiled: Blood itself is installed by the OCR岗 in its isolated dir,
+// this岗 must not install a second copy. Integration岗: compile-check
+// this file first; fix type spellings (i64/f64/[u8]) to the pinned
+// Blood version if the checker objects. The C surface in pin_shim.h is
+// the contract; this file is only a typed view of it.
+//
+// package.blood needs (merge into the app package):
+//   ffi: Ffi {
+//       symbols: ["bs_pin_*"]
+//       macos: Link {
+//           c_sources: ["pin/pin_shim.m", "pin/pin_logic.c"]
+//           c_flags: ["-fobjc-arc"]
+//           frameworks: ["AppKit"]
+//       }
+//   }
+// Slices cross as (ptr, len) per the FFI guide, matching
+// bs_pin_create_image(const unsigned char*, size_t, ...).
+
+namespace pin
+
+extern service Pin {
+    // data = PNG/JPEG/TIFF bytes; x<0 centres on main screen;
+    // scale = points per image pixel. Returns id > 0, 0 = failure.
+    fn create_image(data: [u8], x: f64, y: f64, scale: f64) -> i32 = "bs_pin_create_image"
+    fn create_from_clipboard(x: f64, y: f64, scale: f64) -> i32 = "bs_pin_create_from_clipboard"
+    fn copy_to_clipboard(id: i32) -> bool = "bs_pin_copy_to_clipboard"
+    fn close(id: i32) -> bool = "bs_pin_close"
+    fn close_all() -> i32 = "bs_pin_close_all"
+    fn count() -> i32 = "bs_pin_count"
+    fn set_alpha(id: i32, alpha: f64) -> bool = "bs_pin_set_alpha"
+    fn set_scale(id: i32, scale: f64) -> bool = "bs_pin_set_scale"
+}
+
+// Thin wrappers so call sites read in domain terms and `needs { Pin }`
+// stays explicit. Main-thread only (AppKit rule) — call from the UI
+// event loop, never from a worker task.
+pub fn pin_png(png: [u8]) -> i32 needs { Pin } {
+    Pin.create_image(png, -1.0, -1.0, 0.5)
+}
+
+pub fn pin_clipboard() -> i32 needs { Pin } {
+    Pin.create_from_clipboard(-1.0, -1.0, 0.5)
+}
+
+pub fn close_all() -> i32 needs { Pin } {
+    Pin.close_all()
+}

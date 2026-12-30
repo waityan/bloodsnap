@@ -1,0 +1,50 @@
+// capture.blood — 截图外壳模块的 Blood 绑定(未编译验证:本岗期间 Mac 上
+// blood 未入 PATH,语法按官方 FFI 指南 extern service 形态写,集成岗以
+// 实际钉死版本 blood guide ffi 为准校正)。
+//
+// package.blood 需加:
+//   ffi: Ffi {
+//       symbols: ["bs_*"]
+//       macos: Link {
+//           c_sources: ["capture/src/bs_geometry.c",
+//                       "capture/src/bs_hotkeys.c",
+//                       "capture/src/bs_shim.m"]
+//           c_flags: ["-fobjc-arc"]
+//           frameworks: ["AppKit", "Carbon", "ScreenCaptureKit"]
+//       }
+//   }
+// 回调(Blood 函数被 C 调用)需在 Dep 边 allow_callbacks 声明回调名,
+// 或经 std.ffi.CFn 取函数地址以 u64 传入(下方 register 的 cb 参数)。
+// 结构体跨界:move = 按值传(见 anomalyco/blood#418),故 BSRect/BSChord
+// 参数一律 move;结果结构体按值返回。
+
+namespace capture
+
+@repr(C) @derive(Copy)
+pub struct Rect { x: f64, y: f64, w: f64, h: f64 }
+
+@repr(C) @derive(Copy)
+pub struct Chord { keycode: u32, modifiers: u32 }
+
+// 动作 id 与 bs_capture.h 一致:
+// 0 框选 / 1 全屏 / 2 贴图(剪贴板) / 3 OCR / 4 长截图
+pub extern service Capture {
+    // 纯逻辑:快捷键表
+    fn bs_hotkeys_defaults(mut table: [Chord; 5]) = "bs_hotkeys_defaults"
+    fn bs_hotkey_set(mut table: [Chord; 5], action: i32, move chord: Chord) -> i32 = "bs_hotkey_set"
+    fn bs_chord_system_conflict(move chord: Chord) -> std.ffi.CStr = "bs_chord_system_conflict"
+    // 注册/注销(cb = CFn 地址,ctx = 上下文指针;回调签名
+    // fn(action: i32, ctx: u64),主线程 runloop 上调用)
+    fn bs_hotkeys_register_all(table: [Chord; 5], cb: u64, ctx: u64, mut status: [i32; 5]) -> i32 = "bs_hotkeys_register_all"
+    fn bs_hotkeys_unregister_all() = "bs_hotkeys_unregister_all"
+    // 配置持久化(默认 ~/Library/Application Support/BloodSnap/config.json)
+    fn bs_hotkeys_load_config(path: std.ffi.CStr, mut table: [Chord; 5]) -> i32 = "bs_hotkeys_load_config"
+    fn bs_hotkeys_save_config(path: std.ffi.CStr, table: [Chord; 5]) -> i32 = "bs_hotkeys_save_config"
+    // 浮层/抓图/设置窗:回调签名见 bs_capture.h
+    fn bs_overlay_show(cb: u64, ctx: u64) -> bool = "bs_overlay_show"
+    fn bs_capture_rect_png(display_id: u32, move rect: Rect, scale: f64, cb: u64, ctx: u64) = "bs_capture_rect_png"
+    fn bs_capture_fullscreen_png(cb: u64, ctx: u64) = "bs_capture_fullscreen_png"
+    fn bs_png_copy_to_clipboard(png: [u8]) -> bool = "bs_png_copy_to_clipboard"
+    fn bs_png_save_to_file(png: [u8], path: Option<std.ffi.CStr>, mut out: [u8]) -> bool = "bs_png_save_to_file"
+    fn bs_show_hotkey_settings(mut table: [Chord; 5], hotkey_cb: u64, hotkey_ctx: u64, on_change: u64, change_ctx: u64) = "bs_show_hotkey_settings"
+}

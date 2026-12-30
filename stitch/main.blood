@@ -1,0 +1,75 @@
+namespace stitch
+
+// Offline driver: stitch <in.bin> <out.raw>
+// in.bin is the BST1 container written by gen_samples.py (and, later, by
+// the capture shim in a debug dump mode). Prints one report line:
+//   top=N bottom=N height=N shifts=a,b,c matched=x/y,... ambiguous=0/1
+// Exit 0 ok, 2 alignment failed, 3 bad input/usage.
+
+priv fn u32le(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() + d[at + 1].to_u64() * 256 + d[at + 2].to_u64() * 65536 + d[at + 3].to_u64() * 16777216
+}
+
+priv fn i32le(d: [u8], at: u64) -> i64 {
+    let v = u32le(d, at).to_i64()
+    if v >= 2147483648 { v - 4294967296 } else { v }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: stitch <in.bin> <out.raw>")
+            return 3
+        }
+        let data = std.sys.Fs.read(args[0])?
+        if data.len() < 24 || data[0] != 66 || data[1] != 83 || data[2] != 84 || data[3] != 49 {
+            std.sys.Stdio.eprintln("bad container")
+            return 3
+        }
+        let w = u32le(data, 4)
+        let h = u32le(data, 8)
+        let frames = u32le(data, 12)
+        let ignore_right = u32le(data, 20)
+        let header = 24 + frames * 4
+        let frame_bytes = w * h * 4
+        if data.len() != header + frames * frame_bytes {
+            std.sys.Stdio.eprintln("truncated container")
+            return 3
+        }
+        let stitcher = Stitcher.new(w, h, move Options { ignore_right_px: ignore_right })
+        let report = ""
+        let ambiguous_any = false
+        let ok = true
+        for i in 0..frames {
+            let hint = i32le(data, 24 + i * 4)
+            let start = header + i * frame_bytes
+            let r = stitcher.push(data[start..start + frame_bytes], hint)
+            if i > 0 {
+                if report.len() > 0 {
+                    report.push(",")
+                }
+                report.push("${r.matched}/${r.overlap}")
+            }
+            if r.ambiguous {
+                ambiguous_any = true
+            }
+            if !r.ok {
+                ok = false
+                break
+            }
+        }
+        let done = move stitcher.finish()
+        std.sys.Fs.write(args[1], done.pixels)?
+        let shifts = ""
+        for i in 0..done.shifts.len() {
+            if i > 0 {
+                shifts.push(",")
+            }
+            shifts.push("${done.shifts[i]}")
+        }
+        let amb: u64 = if ambiguous_any { 1 } else { 0 }
+        std.sys.Stdio.write_out("top=${done.top} bottom=${done.bottom} height=${done.height} shifts=$shifts matched=$report ambiguous=$amb\n")?
+        if ok { 0 } else { 2 }
+    }
+}

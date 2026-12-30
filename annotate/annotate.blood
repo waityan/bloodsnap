@@ -1,0 +1,56 @@
+// annotate.blood - Blood 侧绑定(标注模块)
+// 状态: 按官方 FFI 文档(useblood.dev 2026-12-25, extern service 模式)
+// 编写, 未编译验证——Blood 本体由 OCR 岗隔离安装, 集成岗须用钉死版本
+// 实编译, 语法出入以编译器报错为准修正。C 核心(annotate.c)已在
+// Linux + macOS clang 双端实测(见 REPORT.md)。
+//
+// 工具 8 件: 矩形/椭圆/箭头/画笔/马赛克/
+// 文字/序号/高亮。直线不做。
+
+namespace annotate
+
+// 工具编号与 C 侧 AnnTool 一致
+pub const RECT: i32 = 0
+pub const ARROW: i32 = 1
+pub const PEN: i32 = 2
+pub const MOSAIC: i32 = 3
+pub const TEXT: i32 = 4
+pub const NUMBER: i32 = 5
+pub const HIGHLIGHT: i32 = 6
+
+extern service Ann {
+    fn doc_new() -> u64 = "ann_blood_doc_new"
+    fn doc_free(doc: u64) = "ann_blood_doc_free"
+    fn doc_count(doc: u64) -> i32 = "ann_blood_doc_count"
+    // 几何件: rect/arrow/mosaic 用 x0,y0,x1,y1; text/number 用 x0,y0
+    fn add_shape(doc: u64, tool: i32, x0: f64, y0: f64, x1: f64, y1: f64,
+                 rgba: u32, width: f64, mosaic_block: i32,
+                 font_size: f64) -> i32 = "ann_blood_add_shape"
+    // 折线件: pen/highlight, pts 为 [x0,y0,x1,y1,...]
+    fn add_polyline(doc: u64, tool: i32, pts: [f64], rgba: u32,
+                    width: f64) -> i32 = "ann_blood_add_polyline"
+    fn add_text(doc: u64, x: f64, y: f64, utf8: [u8], rgba: u32,
+                font_size: f64) -> i32 = "ann_blood_add_text"
+    fn delete(doc: u64, index: i32) -> i32 = "ann_blood_delete"
+    fn clear(doc: u64) = "ann_blood_clear"
+    fn undo(doc: u64) -> i32 = "ann_blood_undo"
+    fn redo(doc: u64) -> i32 = "ann_blood_redo"
+    // 渲染: base/out 为 w*h*4 RGBA 缓冲(切片 ptr+len 传递)
+    fn render(doc: u64, base: [u8], mut out: [u8], w: i32, h: i32) = "ann_blood_render"
+    fn write_png(path: [u8], px: [u8], w: i32, h: i32) -> i32 = "ann_blood_write_png"
+}
+
+// package.blood 需声明(集成岗并入主包 manifest):
+//   ffi: Ffi {
+//       symbols: ["ann_blood_doc_new", "ann_blood_doc_free",
+//                 "ann_blood_doc_count", "ann_blood_add_shape",
+//                 "ann_blood_add_polyline", "ann_blood_add_text",
+//                 "ann_blood_delete", "ann_blood_clear",
+//                 "ann_blood_undo", "ann_blood_redo",
+//                 "ann_blood_render", "ann_blood_write_png"]
+//       c_sources: ["annotate.c", "annotate_blood_bridge.c"]
+//       libs: ["z"]
+//       macos: { frameworks: ["CoreText", "CoreGraphics", "Foundation"] }
+//   }
+// 中文文字: C 核心只画 ASCII, 集成层在 render 后对含中文的 TEXT 件
+// 调 annotate_text_shim.m 的 ann_shim_draw_text 覆盖绘制(见 README)。

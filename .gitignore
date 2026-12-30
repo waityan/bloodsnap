@@ -1,0 +1,17 @@
+# build artifacts
+*.app/
+BloodSnap-bin
+build/
+*.o
+*.a
+# evidence / logs / local config
+evidence/
+*.log
+config.json
+.DS_Store
+# signing material must never be committed
+*.p12
+*.pem
+*.key
+*.cer
+*.crt

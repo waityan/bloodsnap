@@ -1,0 +1,1549 @@
+/* bs_shim.m — 截图外壳 ObjC shim:Carbon 全局快捷键 / 框选浮层 /
+ * ScreenCaptureKit 抓图 / 剪贴板与保存 / 快捷键录制设置窗 / 配置落盘。
+ * 编译:clang -fobjc-arc -mmacosx-version-min=15.0
+ *       -framework AppKit -framework Carbon -framework ScreenCaptureKit
+ * 纪律:本文件任何函数被调用前不弹 TCC;只有 bs_capture_* 首次调用触发
+ * 系统「屏幕录制」授权(用户最后一步)。快捷键注册零授权。
+ */
+#import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <ServiceManagement/ServiceManagement.h>
+#include "bs_capture.h"
+#include "bs_i18n.h"
+#include "annotate.h"
+#import "bs_opaque_button.h"
+#include <string.h>
+#include <unistd.h>
+
+/* 集成层日志(bs_app.m)前置声明:浮层开关/拒绝原因都留一行。 */
+extern void bs_app_log(const uint8_t *utf8, size_t len);
+static void bs_shim_log(NSString *msg) {
+    const char *s = msg.UTF8String;
+    bs_app_log((const uint8_t *)s, strlen(s));
+}
+
+/* ================= 快捷键注册(Carbon) ================= */
+
+static EventHotKeyRef g_hotkey_refs[BS_ACTION_COUNT];
+static EventHandlerRef g_hotkey_handler = NULL;
+static BSHotkeyCallback g_hotkey_cb = NULL;
+static void *g_hotkey_ctx = NULL;
+
+static uint32_t bs_mods_to_carbon(uint32_t mods) {
+    uint32_t out = 0;
+    if (mods & BS_MOD_CMD)   out |= cmdKey;
+    if (mods & BS_MOD_SHIFT) out |= shiftKey;
+    if (mods & BS_MOD_OPT)   out |= optionKey;
+    if (mods & BS_MOD_CTRL)  out |= controlKey;
+    return out;
+}
+static uint32_t ns_mods_to_bs(NSEventModifierFlags flags) {
+    uint32_t out = 0;
+    if (flags & NSEventModifierFlagCommand) out |= BS_MOD_CMD;
+    if (flags & NSEventModifierFlagShift)   out |= BS_MOD_SHIFT;
+    if (flags & NSEventModifierFlagOption)  out |= BS_MOD_OPT;
+    if (flags & NSEventModifierFlagControl) out |= BS_MOD_CTRL;
+    return out;
+}
+
+static OSStatus bs_hotkey_event_handler(EventHandlerCallRef next,
+                                        EventRef event, void *user) {
+    (void)next; (void)user;
+    EventHotKeyID hot_id;
+    OSStatus err = GetEventParameter(event, kEventParamDirectObject,
+                                     typeEventHotKeyID, NULL,
+                                     sizeof(hot_id), NULL, &hot_id);
+    if (err == noErr && hot_id.signature == 'BSNP' &&
+        hot_id.id >= 1 && hot_id.id <= BS_ACTION_COUNT && g_hotkey_cb) {
+        g_hotkey_cb((int)hot_id.id - 1, g_hotkey_ctx);
+    }
+    return noErr;
+}
+
+int bs_hotkeys_register_all(const BSHotkeyTable *table,
+                            BSHotkeyCallback cb, void *ctx,
+                            int32_t *status_out) {
+    bs_hotkeys_unregister_all();
+    g_hotkey_cb = cb;
+    g_hotkey_ctx = ctx;
+    if (!g_hotkey_handler) {
+        EventTypeSpec spec = { kEventClassKeyboard, kEventHotKeyPressed };
+        InstallEventHandler(GetApplicationEventTarget(),
+                            bs_hotkey_event_handler, 1, &spec, NULL,
+                            &g_hotkey_handler);
+    }
+    int ok = 0;
+    for (int i = 0; i < BS_ACTION_COUNT; i++) {
+        EventHotKeyID hot_id = { 'BSNP', (UInt32)(i + 1) };
+        OSStatus err = RegisterEventHotKey(
+            table->chords[i].keycode,
+            bs_mods_to_carbon(table->chords[i].modifiers),
+            hot_id, GetApplicationEventTarget(), 0, &g_hotkey_refs[i]);
+        if (status_out) status_out[i] = (int32_t)err;
+        if (err == noErr) ok++;
+        else g_hotkey_refs[i] = NULL;
+    }
+    return ok;
+}
+
+void bs_hotkeys_unregister_all(void) {
+    for (int i = 0; i < BS_ACTION_COUNT; i++) {
+        if (g_hotkey_refs[i]) {
+            UnregisterEventHotKey(g_hotkey_refs[i]);
+            g_hotkey_refs[i] = NULL;
+        }
+    }
+}
+
+/* ================= 配置持久化 ================= */
+
+int bs_default_config_path(char *buf, size_t buf_len) {
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:
+        @"Library/Application Support/BloodSnap/config.json"];
+    const char *utf8 = path.UTF8String;
+    size_t n = strlen(utf8);
+    if (n + 1 > buf_len) return -1;
+    memcpy(buf, utf8, n + 1);
+    return (int)n;
+}
+
+int bs_hotkeys_load_config(const char *path, BSHotkeyTable *table) {
+    bs_hotkeys_defaults(table);
+    NSString *ns_path = [NSString stringWithUTF8String:path];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:ns_path]) return 1;
+    NSError *err = nil;
+    NSString *text = [NSString stringWithContentsOfFile:ns_path
+                                               encoding:NSUTF8StringEncoding
+                                                  error:&err];
+    if (!text) return -1;
+    return bs_hotkeys_parse(text.UTF8String, table);
+}
+
+/* 读现有 config.json 为可变字典;不存在/坏 JSON 返回空字典。 */
+static NSMutableDictionary *bs_config_read_dict(NSString *ns_path) {
+    NSData *data = [NSData dataWithContentsOfFile:ns_path];
+    if (!data) return [NSMutableDictionary dictionary];
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0
+                                               error:nil];
+    if (![obj isKindOfClass:[NSDictionary class]])
+        return [NSMutableDictionary dictionary];
+    return [obj mutableCopy];
+}
+static BOOL bs_config_write_dict(NSString *ns_path, NSDictionary *dict) {
+    NSError *err = nil;
+    [[NSFileManager defaultManager]
+        createDirectoryAtPath:[ns_path stringByDeletingLastPathComponent]
+        withIntermediateDirectories:YES attributes:nil error:&err];
+    if (err) return NO;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:dict
+                        options:NSJSONWritingPrettyPrinted error:&err];
+    if (!data) return NO;
+    return [data writeToFile:ns_path atomically:YES];
+}
+
+int bs_hotkeys_save_config(const char *path, const BSHotkeyTable *table) {
+    char json[512];
+    if (bs_hotkeys_serialize(table, json, sizeof(json)) < 0) return -1;
+    NSString *ns_path = [NSString stringWithUTF8String:path];
+    /* 合并写回:保留 url_actions_enabled 等额外键,不因改键冲掉安全门 */
+    NSMutableDictionary *dict = bs_config_read_dict(ns_path);
+    id fresh = [NSJSONSerialization
+        JSONObjectWithData:[[NSString stringWithUTF8String:json]
+                               dataUsingEncoding:NSUTF8StringEncoding]
+                   options:0 error:nil];
+    if ([fresh isKindOfClass:[NSDictionary class]]) {
+        dict[@"version"] = fresh[@"version"] ?: @1;
+        dict[@"hotkeys"] = fresh[@"hotkeys"] ?: @{};
+    } else {
+        return -1;
+    }
+    return bs_config_write_dict(ns_path, dict) ? 0 : -1;
+}
+
+/* URL 动作安全门:默认关;每次调用重读配置,改完不用重启。 */
+bool bs_url_actions_enabled(void) {
+    char path[1024];
+    if (bs_default_config_path(path, sizeof(path)) <= 0) return false;
+    NSDictionary *dict = bs_config_read_dict(
+        [NSString stringWithUTF8String:path]);
+    id v = dict[@"url_actions_enabled"];
+    return [v isKindOfClass:[NSNumber class]] && [v boolValue];
+}
+bool bs_url_actions_set_enabled(bool enabled) {
+    char path[1024];
+    if (bs_default_config_path(path, sizeof(path)) <= 0) return false;
+    NSString *ns_path = [NSString stringWithUTF8String:path];
+    NSMutableDictionary *dict = bs_config_read_dict(ns_path);
+    dict[@"url_actions_enabled"] = @(enabled);
+    if (!dict[@"version"]) dict[@"version"] = @1;
+    return bs_config_write_dict(ns_path, dict);
+}
+
+/* ---- 通用/标注设置键（合并写回，旧 config 无键用默认值） ---- */
+static NSDictionary *bs_config_dict(void) {
+    char path[1024];
+    if (bs_default_config_path(path, sizeof(path)) <= 0) return @{};
+    return bs_config_read_dict([NSString stringWithUTF8String:path]);
+}
+static BOOL bs_config_set(NSString *key, id value) {
+    char path[1024];
+    if (bs_default_config_path(path, sizeof(path)) <= 0) return NO;
+    NSString *ns_path = [NSString stringWithUTF8String:path];
+    NSMutableDictionary *dict = bs_config_read_dict(ns_path);
+    dict[key] = value;
+    if (!dict[@"version"]) dict[@"version"] = @1;
+    return bs_config_write_dict(ns_path, dict);
+}
+static NSString *bs_config_save_dir(void) {
+    id v = bs_config_dict()[@"save_dir"];
+    if ([v isKindOfClass:[NSString class]] && [v length] > 0)
+        return [v stringByExpandingTildeInPath];
+    return [NSHomeDirectory()
+        stringByAppendingPathComponent:@"Pictures/BloodSnap"];
+}
+static BOOL bs_config_save_format_jpg(void) {
+    id v = bs_config_dict()[@"save_format"];
+    return [v isKindOfClass:[NSString class]] &&
+           [[(NSString *)v lowercaseString] isEqualToString:@"jpg"];
+}
+int bs_default_overlay_action(void) {
+    id v = bs_config_dict()[@"default_action"];
+    if ([v isKindOfClass:[NSString class]]) {
+        if ([v isEqualToString:@"save"]) return BS_OVERLAY_SAVE;
+        if ([v isEqualToString:@"pin"]) return BS_OVERLAY_PIN;
+    }
+    return BS_OVERLAY_COPY;
+}
+void bs_annotate_defaults(int *color_index, int *width_index, bool *filled) {
+    NSDictionary *d = bs_config_dict();
+    int ci = 0, wi = 1; bool f = false;
+    id v = d[@"annotate_color_index"];
+    if ([v isKindOfClass:[NSNumber class]]) ci = [(NSNumber *)v intValue];
+    v = d[@"annotate_width_index"];
+    if ([v isKindOfClass:[NSNumber class]]) wi = [(NSNumber *)v intValue];
+    v = d[@"annotate_filled"];
+    if ([v isKindOfClass:[NSNumber class]]) f = [(NSNumber *)v boolValue];
+    if (ci < 0 || ci >= ANN_PALETTE_COUNT) ci = 0;
+    if (wi < 0 || wi >= ANN_WIDTHS_COUNT) wi = 1;
+    if (color_index) *color_index = ci;
+    if (width_index) *width_index = wi;
+    if (filled) *filled = f;
+}
+
+/* ================= 剪贴板 / 保存 ================= */
+
+bool bs_png_copy_to_clipboard(const uint8_t *png, size_t png_len) {
+    if (!png || png_len == 0) return false;
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    [pb clearContents];
+    NSData *data = [NSData dataWithBytes:png length:png_len];
+    return [pb setData:data forType:NSPasteboardTypePNG];
+}
+
+/* PNG 字节按格式写进目录（shot-时间戳.png|.jpg，JPG 质量 0.85）。
+   bs_png_save_to_file 与自验共用。 */
+static BOOL bs_save_image_to_dir(const uint8_t *png, size_t png_len,
+                                 NSString *dir, BOOL jpg,
+                                 NSString **out_ns_path) {
+    NSData *data = [NSData dataWithBytes:png length:png_len];
+    NSString *ext = @"png";
+    if (jpg) {
+        NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:data];
+        NSData *jpeg = rep ? [rep representationUsingType:
+                                  NSBitmapImageFileTypeJPEG
+                              properties:@{NSImageCompressionFactor: @0.85}]
+                           : nil;
+        if (!jpeg) return NO;
+        data = jpeg;
+        ext = @"jpg";
+    }
+    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+    fmt.dateFormat = @"yyyyMMdd-HHmmss";
+    NSString *base = [NSString stringWithFormat:@"shot-%@",
+                      [fmt stringFromDate:[NSDate date]]];
+    NSString *ns_path = [dir stringByAppendingPathComponent:
+        [base stringByAppendingPathExtension:ext]];
+    int suffix = 2;
+    while ([[NSFileManager defaultManager] fileExistsAtPath:ns_path]) {
+        ns_path = [dir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"%@-%d.%@", base, suffix++, ext]];
+    }
+    NSError *err = nil;
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:&err];
+    if (err) return NO;
+    if (![data writeToFile:ns_path atomically:YES]) return NO;
+    if (out_ns_path) *out_ns_path = ns_path;
+    return YES;
+}
+
+bool bs_png_save_to_file(const uint8_t *png, size_t png_len, const char *path,
+                         char *out_path, size_t out_path_len) {
+    if (!png || png_len == 0) return false;
+    NSString *ns_path = nil;
+    if (path) {
+        ns_path = [NSString stringWithUTF8String:path];
+        NSError *err = nil;
+        [[NSFileManager defaultManager]
+            createDirectoryAtPath:[ns_path stringByDeletingLastPathComponent]
+            withIntermediateDirectories:YES attributes:nil error:&err];
+        if (err) return false;
+        NSData *data = [NSData dataWithBytes:png length:png_len];
+        if (![data writeToFile:ns_path atomically:YES]) return false;
+    } else {
+        /* 全部保存出口（框选/跟拍/标注/URL out=save）走 config
+           save_dir + save_format。 */
+        BOOL jpg = bs_config_save_format_jpg();
+        if (!bs_save_image_to_dir(png, png_len, bs_config_save_dir(),
+                                  jpg, &ns_path))
+            return false;
+        bs_shim_log([NSString stringWithFormat:
+            @"save ok format=%@ path=%@", jpg ? @"jpg" : @"png", ns_path]);
+    }
+    if (out_path && out_path_len > 0) {
+        const char *utf8 = ns_path.UTF8String;
+        size_t n = strlen(utf8);
+        if (n + 1 > out_path_len) return false;
+        memcpy(out_path, utf8, n + 1);
+    }
+    return true;
+}
+
+bool bs_save_selftest_format(const uint8_t *png, size_t png_len,
+                             const char *dir, bool jpg,
+                             char *out_path, size_t out_path_len) {
+    if (!png || png_len == 0 || !dir) return false;
+    NSString *ns_path = nil;
+    if (!bs_save_image_to_dir(png, png_len,
+                              [NSString stringWithUTF8String:dir],
+                              jpg, &ns_path))
+        return false;
+    NSData *data = [NSData dataWithContentsOfFile:ns_path];
+    BOOL magic = NO;
+    if (data.length > 4) {
+        const uint8_t *b = data.bytes;
+        magic = jpg ? (b[0] == 0xFF && b[1] == 0xD8)
+                    : (b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' &&
+                       b[3] == 'G');
+    }
+    bs_shim_log([NSString stringWithFormat:
+        @"selftest save_format %@ ok=%d bytes=%lu path=%@",
+        jpg ? @"jpg" : @"png", magic, (unsigned long)data.length, ns_path]);
+    if (out_path && out_path_len > 0) {
+        const char *utf8 = ns_path.UTF8String;
+        size_t n = strlen(utf8);
+        if (n + 1 > out_path_len) return false;
+        memcpy(out_path, utf8, n + 1);
+    }
+    return magic;
+}
+
+/* ================= ScreenCaptureKit 抓图 ================= */
+
+static void bs_capture_display_rect(uint32_t display_id, BSRect rect_points,
+                                    double scale,
+                                    BSCaptureCallback cb, void *ctx) {
+    [SCShareableContent getShareableContentWithCompletionHandler:
+        ^(SCShareableContent *content, NSError *error) {
+        if (error || !content) {
+            NSString *msg = error.localizedDescription ?:
+                BS_L(@"无可共享内容", @"No shareable content");
+            dispatch_async(dispatch_get_main_queue(), ^{
+                cb(NULL, 0, msg.UTF8String, ctx);
+            });
+            return;
+        }
+        SCDisplay *display = nil;
+        for (SCDisplay *d in content.displays)
+            if (d.displayID == display_id) { display = d; break; }
+        if (!display) display = content.displays.firstObject;
+        if (!display) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                cb(NULL, 0, bs_lang_is_zh() ? "找不到显示器" : "Display not found", ctx);
+            });
+            return;
+        }
+        /* 排除本程序全部窗口(浮层/贴图/设置窗都不进截图) */
+        NSMutableArray<SCWindow *> *own = [NSMutableArray array];
+        pid_t pid = getpid();
+        for (SCWindow *w in content.windows)
+            if (w.owningApplication.processID == pid) [own addObject:w];
+        SCContentFilter *filter =
+            [[SCContentFilter alloc] initWithDisplay:display
+                                    excludingWindows:own];
+        SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
+        BSIntRect px = bs_rect_to_pixels(rect_points, scale);
+        config.sourceRect = CGRectMake(rect_points.x, rect_points.y,
+                                       rect_points.w, rect_points.h);
+        config.width = (size_t)px.w;
+        config.height = (size_t)px.h;
+        config.showsCursor = NO;
+        [SCScreenshotManager captureImageWithFilter:filter
+                                      configuration:config
+                                  completionHandler:
+            ^(CGImageRef image, NSError *cap_error) {
+            NSData *png = nil;
+            NSString *msg = nil;
+            if (image) {
+                NSBitmapImageRep *rep =
+                    [[NSBitmapImageRep alloc] initWithCGImage:image];
+                png = [rep representationUsingType:NSBitmapImageFileTypePNG
+                                        properties:@{}];
+                if (!png) msg = BS_L(@"PNG 编码失败", @"PNG encoding failed");
+            } else {
+                msg = cap_error.localizedDescription ?:
+                    BS_L(@"抓图失败", @"Capture failed");
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (png) cb(png.bytes, png.length, NULL, ctx);
+                else cb(NULL, 0, msg.UTF8String, ctx);
+            });
+        }];
+    }];
+}
+
+void bs_capture_rect_png(uint32_t display_id, BSRect rect_points, double scale,
+                         BSCaptureCallback cb, void *ctx) {
+    bs_capture_display_rect(display_id, rect_points, scale, cb, ctx);
+}
+
+static NSScreen *bs_screen_under_mouse(void) {
+    NSPoint mouse = [NSEvent mouseLocation];
+    for (NSScreen *screen in [NSScreen screens])
+        if (NSPointInRect(mouse, screen.frame)) return screen;
+    return [NSScreen mainScreen];
+}
+static uint32_t bs_display_id_of_screen(NSScreen *screen) {
+    return [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+}
+
+void bs_capture_fullscreen_png(BSCaptureCallback cb, void *ctx) {
+    NSScreen *screen = bs_screen_under_mouse();
+    BSRect rect = {0, 0, screen.frame.size.width, screen.frame.size.height};
+    bs_capture_display_rect(bs_display_id_of_screen(screen), rect,
+                            screen.backingScaleFactor, cb, ctx);
+}
+
+/* ================= 框选浮层 ================= */
+
+@class BSOverlayView;
+static NSPanel *g_overlay_panel = nil;
+static BSOverlayView *g_overlay_view = nil;
+static BSOverlayCallback g_overlay_cb = NULL;
+static void *g_overlay_ctx = NULL;
+static uint32_t g_overlay_display_id = 0;
+static double g_overlay_scale = 1;
+
+@interface BSOverlayView : NSView
+@property (nonatomic) BSRect selection;      /* 显示器内点坐标,左上原点 */
+@property (nonatomic) BOOL hasSelection;
+@property (nonatomic) BSRect hoverWindow;    /* 悬停窗口高亮(无选区时) */
+@property (nonatomic) BOOL hasHoverWindow;
+@property (nonatomic, strong) NSMutableArray<NSButton *> *toolbar;
+@end
+
+@implementation BSOverlayView {
+    NSPoint _dragStartView;   /* 视图坐标(左下原点) */
+    BSRect _dragStartSel;
+    int _dragHandle;          /* -2=新建选区,-1=无,>=0 手柄/移动 */
+    BOOL _dragMoved;
+}
+
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)isFlipped { return NO; }
+
+/* 视图点 -> 显示器左上原点点 */
+- (BSPoint)toDisplayPoint:(NSPoint)p {
+    return (BSPoint){ p.x, self.bounds.size.height - p.y };
+}
+- (NSRect)viewRectFromDisplay:(BSRect)r {
+    return NSMakeRect(r.x, self.bounds.size.height - r.y - r.h, r.w, r.h);
+}
+- (BSRect)displayBounds {
+    return (BSRect){0, 0, self.bounds.size.width, self.bounds.size.height};
+}
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _dragHandle = -1;
+        self.toolbar = [NSMutableArray array];
+        /* 左右顺序（2026-12-30 用户定）：取消在最左、复制（主按钮）
+           在最右；回车=复制逻辑不变。 */
+        NSArray<NSString *> *titles = @[
+            BS_L(@"取消", @"Cancel"), BS_L(@"滚动截屏", @"Scroll Capture"),
+            @"OCR", BS_L(@"标注", @"Annotate"), BS_L(@"贴图", @"Pin"),
+            BS_L(@"保存", @"Save"), BS_L(@"复制", @"Copy")];
+        int actions[] = {BS_OVERLAY_CANCEL, BS_OVERLAY_LONG, BS_OVERLAY_OCR,
+                         BS_OVERLAY_ANNOTATE, BS_OVERLAY_PIN, BS_OVERLAY_SAVE,
+                         BS_OVERLAY_COPY};
+        for (NSUInteger i = 0; i < titles.count; i++) {
+            BSOpaqueButton *btn = [BSOpaqueButton
+                buttonWithFrame:NSMakeRect(0, 0, 64, 28)
+                          title:titles[i] target:self
+                         action:@selector(toolbarClicked:)];
+            btn.font = [NSFont systemFontOfSize:12];
+            /* 工具条按钮不抢键盘焦点：选区确认后回车必须直达浮层
+               keyDown=复制，不被按钮焦点吞掉或误触发其他按钮。 */
+            btn.refusesFirstResponder = YES;
+            if (actions[i] == bs_default_overlay_action()) btn.bsPrimary = YES;
+            btn.tag = actions[i];
+            btn.hidden = YES;
+            [self addSubview:btn];
+            [self.toolbar addObject:btn];
+        }
+    }
+    return self;
+}
+
+- (void)layoutToolbar {
+    BOOL show = self.hasSelection && bs_rect_is_valid(self.selection);
+    CGFloat total_w = 0;
+    for (NSButton *btn in self.toolbar) {
+        [btn sizeToFit];
+        total_w += btn.frame.size.width + 6;
+    }
+    total_w -= 6;
+    NSRect sel = [self viewRectFromDisplay:self.selection];
+    CGFloat x = sel.origin.x + sel.size.width - total_w;
+    CGFloat y = sel.origin.y - 34;               /* 选区下方 */
+    if (y < 8) y = sel.origin.y + sel.size.height + 8; /* 贴底改上方 */
+    x = MAX(8, MIN(x, self.bounds.size.width - total_w - 8));
+    for (NSButton *btn in self.toolbar) {
+        btn.hidden = !show;
+        if (show) {
+            NSRect f = btn.frame;
+            f.origin = NSMakePoint(x, y);
+            btn.frame = f;
+            x += f.size.width + 6;
+        }
+    }
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    /* 全屏压暗,选区挖空 */
+    NSBezierPath *dim = [NSBezierPath bezierPathWithRect:self.bounds];
+    if (self.hasSelection && bs_rect_is_valid(self.selection)) {
+        [dim appendBezierPathWithRect:[self viewRectFromDisplay:self.selection]];
+        dim.windingRule = NSWindingRuleEvenOdd;
+    }
+    [[NSColor colorWithWhite:0 alpha:0.35] setFill];
+    [dim fill];
+
+    if (!self.hasSelection && self.hasHoverWindow) {
+        NSRect r = [self viewRectFromDisplay:self.hoverWindow];
+        [[NSColor colorWithWhite:1 alpha:0.12] setFill];
+        NSRectFill(r);
+        [[NSColor systemBlueColor] setStroke];
+        NSBezierPath *p = [NSBezierPath bezierPathWithRect:NSInsetRect(r, 1, 1)];
+        p.lineWidth = 2;
+        [p stroke];
+    }
+    if (self.hasSelection && bs_rect_is_valid(self.selection)) {
+        NSRect r = [self viewRectFromDisplay:self.selection];
+        [[NSColor systemBlueColor] setStroke];
+        NSBezierPath *p = [NSBezierPath bezierPathWithRect:NSInsetRect(r, 0.5, 0.5)];
+        p.lineWidth = 1.5;
+        [p stroke];
+        /* 八手柄 */
+        CGFloat xs[3] = {r.origin.x, r.origin.x + r.size.width / 2,
+                         r.origin.x + r.size.width};
+        CGFloat ys[3] = {r.origin.y, r.origin.y + r.size.height / 2,
+                         r.origin.y + r.size.height};
+        [[NSColor whiteColor] setFill];
+        [[NSColor systemBlueColor] setStroke];
+        for (int row = 0; row < 3; row++)
+            for (int col = 0; col < 3; col++) {
+                if (row == 1 && col == 1) continue;
+                NSRect h = NSMakeRect(xs[col] - 4, ys[row] - 4, 8, 8);
+                NSBezierPath *hp = [NSBezierPath bezierPathWithRect:h];
+                [hp fill];
+                [hp stroke];
+            }
+        /* 尺寸提示:点 + 像素 */
+        BSIntRect px = bs_rect_to_pixels(self.selection, g_overlay_scale);
+        NSString *label = [NSString stringWithFormat:@"%d × %d px",
+                           px.w, px.h];
+        NSDictionary *attrs = @{
+            NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:12
+                                                                  weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName: [NSColor whiteColor],
+            NSBackgroundColorAttributeName: [NSColor colorWithWhite:0 alpha:1.0], /* 实色 */
+        };
+        NSSize size = [label sizeWithAttributes:attrs];
+        CGFloat ly = r.origin.y + r.size.height + 6;
+        if (ly + size.height > self.bounds.size.height - 4)
+            ly = r.origin.y + r.size.height - size.height - 6;
+        [label drawAtPoint:NSMakePoint(r.origin.x + 2, ly) withAttributes:attrs];
+    }
+}
+
+/* 悬停窗口:CGWindowList 前到后,取含鼠标的第一个普通窗口( bounds 无需 TCC) */
+- (void)updateHoverWindow:(NSPoint)viewPoint {
+    self.hasHoverWindow = NO;
+    if (self.hasSelection) return;
+    BSPoint dp = [self toDisplayPoint:viewPoint];
+    CGRect disp_bounds = CGDisplayBounds(g_overlay_display_id);
+    CGPoint cg_point = CGPointMake(disp_bounds.origin.x + dp.x,
+                                   disp_bounds.origin.y + dp.y);
+    CFArrayRef list = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID);
+    if (!list) return;
+    pid_t pid = getpid();
+    for (NSDictionary *info in (__bridge NSArray *)list) {
+        if ([info[(id)kCGWindowLayer] intValue] != 0) continue;
+        if ([info[(id)kCGWindowOwnerPID] intValue] == pid) continue;
+        if ([info[(id)kCGWindowAlpha] doubleValue] <= 0) continue;
+        CGRect bounds;
+        if (!CGRectMakeWithDictionaryRepresentation(
+                (__bridge CFDictionaryRef)info[(id)kCGWindowBounds], &bounds))
+            continue;
+        if (bounds.size.width < 50 || bounds.size.height < 50) continue;
+        /* 跳过近全屏窗口(桌面/Finder 背景) */
+        if (bounds.size.width > disp_bounds.size.width * 0.99 &&
+            bounds.size.height > disp_bounds.size.height * 0.99) continue;
+        if (!CGRectContainsPoint(bounds, cg_point)) continue;
+        self.hoverWindow = (BSRect){
+            bounds.origin.x - disp_bounds.origin.x,
+            bounds.origin.y - disp_bounds.origin.y,
+            bounds.size.width, bounds.size.height};
+        self.hoverWindow = bs_rect_clamp(self.hoverWindow,
+                                         [self displayBounds], 1);
+        self.hasHoverWindow = YES;
+        break;
+    }
+    CFRelease(list);
+}
+
+- (void)mouseMoved:(NSEvent *)event {
+    if (_dragHandle != -1) return;
+    [self updateHoverWindow:[self convertPoint:event.locationInWindow
+                                      fromView:nil]];
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    _dragStartView = p;
+    _dragMoved = NO;
+    if (self.hasSelection) {
+        int hit = bs_hit_handle(self.selection, [self toDisplayPoint:p], 8);
+        if (hit != BS_HANDLE_NONE) {
+            _dragHandle = hit;
+            _dragStartSel = self.selection;
+            return;
+        }
+    }
+    _dragHandle = -2; /* 新建 */
+    _dragStartSel = (BSRect){0, 0, 0, 0};
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    double dx = p.x - _dragStartView.x;
+    double dy_view = p.y - _dragStartView.y;
+    if (fabs(dx) + fabs(dy_view) > 3) _dragMoved = YES;
+    /* 视图 y 向上,显示器 y 向下 */
+    if (_dragHandle == -2) {
+        BSPoint a = [self toDisplayPoint:_dragStartView];
+        BSPoint b = [self toDisplayPoint:p];
+        self.selection = bs_rect_clamp(
+            bs_rect_normalize(a.x, a.y, b.x, b.y), [self displayBounds], 1);
+        self.hasSelection = bs_rect_is_valid(self.selection);
+    } else if (_dragHandle >= 0) {
+        self.selection = bs_rect_resize(_dragStartSel, _dragHandle,
+                                        dx, -dy_view,
+                                        [self displayBounds], 4);
+    }
+    [self layoutToolbar];
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    (void)event;
+    if (_dragHandle == -2 && !_dragMoved && self.hasHoverWindow) {
+        self.selection = self.hoverWindow; /* 单击选整窗 */
+        self.hasSelection = YES;
+    } else if (self.hasSelection &&
+               (self.selection.w < 4 || self.selection.h < 4)) {
+        self.hasSelection = NO; /* 太小视为误点 */
+    }
+    _dragHandle = -1;
+    [self.window makeFirstResponder:self]; /* 回车直达浮层 */
+    [self layoutToolbar];
+    [self setNeedsDisplay:YES];
+}
+
+- (void)finishWithAction:(int)action {
+    /* 防重复出口(双击工具条/回车+点击竞态):浮层已关或本 view
+       已不是当前浮层时不再回调,状态只复位一次。 */
+    if (!g_overlay_panel || g_overlay_view != self) {
+        bs_shim_log([NSString stringWithFormat:
+            @"overlay finish ignored action=%d reason=already_closed",
+            action]);
+        return;
+    }
+    BSRect rect = self.hasSelection ? self.selection : (BSRect){0, 0, 0, 0};
+    BSOverlayCallback cb = g_overlay_cb;
+    void *ctx = g_overlay_ctx;
+    bs_overlay_close();
+    if (cb) cb(action, rect, g_overlay_display_id, g_overlay_scale, ctx);
+}
+
+- (void)toolbarClicked:(NSButton *)sender {
+    [self finishWithAction:(int)sender.tag];
+}
+
+/* 回车/Esc 在 key equivalent 阶段先于按钮拦截：即使焦点意外落到
+   工具条按钮上，回车也只做复制、不触发焦点按钮。 */
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (event.type == NSEventTypeKeyDown) {
+        if (event.keyCode == 36 || event.keyCode == 76) {
+            if (self.hasSelection)
+                [self finishWithAction:bs_default_overlay_action()];
+            return YES;
+        }
+        if (event.keyCode == 53) {
+            [self finishWithAction:BS_OVERLAY_CANCEL];
+            return YES;
+        }
+    }
+    return [super performKeyEquivalent:event];
+}
+
+- (void)keyDown:(NSEvent *)event {
+    double step = (event.modifierFlags & NSEventModifierFlagShift) ? 10 : 1;
+    switch (event.keyCode) {
+        case 53: /* Esc */
+            [self finishWithAction:BS_OVERLAY_CANCEL];
+            return;
+        case 36: case 76: /* Return/小键盘 Enter = 复制 */
+            if (self.hasSelection) [self finishWithAction:bs_default_overlay_action()];
+            return;
+        case 123: case 124: case 125: case 126: { /* 方向键微移 */
+            if (!self.hasSelection) return;
+            double dx = event.keyCode == 123 ? -step :
+                        event.keyCode == 124 ? step : 0;
+            double dy = event.keyCode == 126 ? -step :
+                        event.keyCode == 125 ? step : 0;
+            self.selection = bs_rect_nudge(self.selection, dx, dy,
+                                           [self displayBounds]);
+            [self layoutToolbar];
+            [self setNeedsDisplay:YES];
+            return;
+        }
+        case 51: /* Delete 清除选区重选 */
+            self.hasSelection = NO;
+            [self layoutToolbar];
+            [self setNeedsDisplay:YES];
+            return;
+        default:
+            [super keyDown:event];
+    }
+}
+@end
+
+bool bs_overlay_is_open(void) { return g_overlay_panel != nil; }
+
+/* 所有出口(复制/保存/贴图/标注/OCR/滚动/取消/Esc/URL cancel/
+   重触发重开)统一走此复位:窗口下屏 + 全部状态清零。 */
+void bs_overlay_close(void) {
+    if (!g_overlay_panel) return;
+    bs_shim_log([NSString stringWithFormat:
+        @"overlay closed windowNumber=%ld visible=%d key=%d",
+        (long)g_overlay_panel.windowNumber,
+        g_overlay_panel.isVisible, g_overlay_panel.isKeyWindow]);
+    [g_overlay_panel orderOut:nil];
+    g_overlay_panel = nil;
+    g_overlay_view = nil;
+    g_overlay_cb = NULL;
+    g_overlay_ctx = NULL;
+}
+
+/* 浮层 panel 子类:无边框也要能成为 key window 收 Esc/回车。 */
+@interface BSOverlayPanel : NSPanel
+@end
+@implementation BSOverlayPanel
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return NO; }
+@end
+
+bool bs_overlay_show(BSOverlayCallback cb, void *ctx) {
+    /* 已开时再触发=关闭重开新浮层,不静默吞掉。
+       根因(2026-12-30 10:55 实证):旧版普通 NSPanel
+       hidesOnDeactivate 默认 YES + 合作式激活下
+       activateIgnoringOtherApps 被拒,热键在其他 app 里触发时
+       浮层建了却不可见/非 key,状态占用,后续触发全被
+       return false 静默吞掉,Esc 也到不了浮层。 */
+    if (g_overlay_panel) {
+        bs_shim_log([NSString stringWithFormat:
+            @"overlay show while open: closing stale overlay and "
+            @"reopening reason=already_open visible=%d key=%d appActive=%d",
+            g_overlay_panel.isVisible, g_overlay_panel.isKeyWindow,
+            NSApp.isActive]);
+        bs_overlay_close();
+    }
+    NSScreen *screen = bs_screen_under_mouse();
+    g_overlay_display_id = bs_display_id_of_screen(screen);
+    g_overlay_scale = screen.backingScaleFactor;
+    g_overlay_cb = cb;
+    g_overlay_ctx = ctx;
+    /* NonactivatingPanel:不激活本 app 也能置前+成 key 收键盘,
+       热键/菜单在其他 app 前台时触发同样可见可操作。 */
+    BSOverlayPanel *panel = [[BSOverlayPanel alloc]
+        initWithContentRect:screen.frame
+                  styleMask:NSWindowStyleMaskBorderless |
+                            NSWindowStyleMaskNonactivatingPanel
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    panel.title = BS_L(@"BloodSnap 框选", @"BloodSnap Region");
+    panel.level = NSScreenSaverWindowLevel;
+    panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                               NSWindowCollectionBehaviorFullScreenAuxiliary |
+                               NSWindowCollectionBehaviorStationary;
+    panel.backgroundColor = [NSColor clearColor];
+    panel.opaque = NO;
+    panel.hasShadow = NO;
+    panel.acceptsMouseMovedEvents = YES;
+    panel.hidesOnDeactivate = NO; /* NSPanel 默认 YES 是隐形占用元凶 */
+    panel.becomesKeyOnlyIfNeeded = NO;
+    panel.releasedWhenClosed = NO;
+    BSOverlayView *view =
+        [[BSOverlayView alloc] initWithFrame:NSMakeRect(0, 0,
+            screen.frame.size.width, screen.frame.size.height)];
+    panel.contentView = view;
+    g_overlay_panel = panel;
+    g_overlay_view = view;
+    [NSApp activateIgnoringOtherApps:YES]; /* 合作式激活,成败不依赖它 */
+    [panel orderFrontRegardless];
+    [panel makeKeyAndOrderFront:nil];
+    [panel makeFirstResponder:view];
+    if (!panel.isVisible) {
+        bs_shim_log(@"overlay show retry reason=not_visible_after_order_front");
+        [panel orderFrontRegardless];
+        [panel makeKeyAndOrderFront:nil];
+        [panel makeFirstResponder:view];
+    }
+    bs_shim_log([NSString stringWithFormat:
+        @"overlay shown windowNumber=%ld visible=%d key=%d appActive=%d "
+        @"frame=%.0f,%.0f %.0fx%.0f disp=%u scale=%.1f",
+        (long)panel.windowNumber, panel.isVisible, panel.isKeyWindow,
+        NSApp.isActive, panel.frame.origin.x, panel.frame.origin.y,
+        panel.frame.size.width, panel.frame.size.height,
+        g_overlay_display_id, g_overlay_scale]);
+    return panel.isVisible;
+}
+
+/* ================= 快捷键录制设置窗 ================= */
+
+@interface BSHotkeyRecorderButton : BSOpaqueButton
+@property (nonatomic) int actionId;
+@property (nonatomic, copy) void (^onRecord)(int action, BSChord chord);
+@property (nonatomic, copy) NSString *boundTitle;
+@end
+
+@implementation BSHotkeyRecorderButton {
+    BOOL _recording;
+}
+- (BOOL)acceptsFirstResponder { return YES; }
+- (void)mouseDown:(NSEvent *)event {
+    (void)event;
+    _recording = YES;
+    self.bsEmphasized = YES;
+    self.title = BS_L(@"请按下组合键…(Esc 取消)",
+                          @"Press the combination… (Esc to cancel)");
+    [self.window makeFirstResponder:self];
+}
+- (void)cancelRecording {
+    _recording = NO;
+    self.bsEmphasized = NO;
+    self.title = self.boundTitle ?: @"";
+}
+- (void)keyDown:(NSEvent *)event {
+    if (!_recording) { [super keyDown:event]; return; }
+    if (event.keyCode == 53) { [self cancelRecording]; return; }
+    /* 纯修饰键按下不算组合,等主键 */
+    if (event.keyCode >= 54 && event.keyCode <= 63) return;
+    BSChord chord = { event.keyCode,
+                      ns_mods_to_bs(event.modifierFlags) };
+    _recording = NO;
+    self.bsEmphasized = NO;
+    if (self.onRecord) self.onRecord(self.actionId, chord);
+}
+@end
+
+/* 集成层日志(bs_app.m);设置窗开关动作记一行。 */
+extern void bs_app_log(const uint8_t *utf8, size_t len);
+static void bs_settings_log(NSString *msg) {
+    const char *s = msg.UTF8String;
+    bs_app_log((const uint8_t *)s, strlen(s));
+}
+
+/* 设置窗（2026-12-30 重做）：单页四组——快捷键/通用/标注/高级，
+   即时生效、落 config.json 合并写回不冲其他键。窗口可滚动，
+   证据渲染整页文档视图。 */
+@interface BSHotkeySettingsController : NSObject
+@property (nonatomic, strong) NSWindow *window;
+@property (nonatomic, strong) NSView *docView;
+@property (nonatomic, strong) NSButton *urlToggle;
+@property (nonatomic, strong) NSButton *autostartToggle;
+@property (nonatomic, strong) NSTextField *autostartStatus;
+@property (nonatomic, strong) NSTextField *saveDirField;
+@property (nonatomic, strong) NSTextField *languageValue;
+@property (nonatomic, strong) NSMutableArray<BSHotkeyRecorderButton *> *recorders;
+@property (nonatomic, strong) NSMutableArray<NSTextField *> *statuses;
+@property (nonatomic, strong) NSMutableArray<NSButton *> *formatButtons;
+@property (nonatomic, strong) NSMutableArray<NSButton *> *defaultButtons;
+@property (nonatomic, strong) NSMutableArray<NSButton *> *colorButtons;
+@property (nonatomic, strong) NSMutableArray<NSButton *> *widthButtons;
+@property (nonatomic, strong) NSMutableArray<NSButton *> *fillButtons;
+@property (nonatomic) BSHotkeyTable *table;
+@property (nonatomic) BSHotkeyCallback hotkeyCb;
+@property (nonatomic) void *hotkeyCtx;
+@property (nonatomic) BSHotkeyChangeCallback onChange;
+@property (nonatomic) void *changeCtx;
+@end
+
+@implementation BSHotkeySettingsController
+
+- (void)refreshTitles {
+    for (int i = 0; i < BS_ACTION_COUNT; i++) {
+        char buf[64];
+        bs_chord_format_display(self.table->chords[i], buf, sizeof(buf));
+        NSString *title = [NSString stringWithUTF8String:buf];
+        self.recorders[i].boundTitle = title;
+        self.recorders[i].title = title;
+    }
+}
+
+- (void)setStatus:(int)action text:(NSString *)text color:(NSColor *)color {
+    self.statuses[action].stringValue = text;
+    self.statuses[action].textColor = color;
+}
+
+/* 变更成功后统一:重注册 + 落盘 + 回调。注册被占则回滚旧键位。 */
+- (BOOL)applyTableWithRollback:(BSHotkeyTable)old action:(int)action {
+    int32_t statuses[BS_ACTION_COUNT];
+    bs_hotkeys_register_all(self.table, self.hotkeyCb, self.hotkeyCtx,
+                            statuses);
+    if (statuses[action] != 0) {
+        *self.table = old;
+        bs_hotkeys_register_all(self.table, self.hotkeyCb, self.hotkeyCtx,
+                                NULL);
+        [self refreshTitles];
+        [self setStatus:action
+                   text:[NSString stringWithFormat:
+                         BS_L(@"该组合已被其他程序占用(错误 %d),已保留原键位",
+                              @"Already used by another app (error %d); kept the old hotkey"),
+                         statuses[action]]
+                  color:[NSColor systemRedColor]];
+        return NO;
+    }
+    char path[1024];
+    if (bs_default_config_path(path, sizeof(path)) > 0)
+        bs_hotkeys_save_config(path, self.table);
+    [self refreshTitles];
+    if (self.onChange) self.onChange(self.table, self.changeCtx);
+    return YES;
+}
+
+- (void)recordAction:(int)action chord:(BSChord)chord {
+    BSHotkeyTable old = *self.table;
+    int rc = bs_hotkey_set(self.table, action, chord);
+    if (rc != 0) {
+        [self refreshTitles];
+        NSString *reason;
+        if (rc == 1) {
+            int other = bs_hotkey_find_conflict(self.table, action, chord);
+            reason = [NSString stringWithFormat:
+                      BS_L(@"与「%s」冲突,未修改",
+                           @"Conflicts with \"%s\"; not changed"),
+                      bs_action_name(other)];
+        } else if (rc == 2) {
+            reason = [NSString stringWithFormat:
+                      BS_L(@"与%s冲突,未修改",
+                           @"Conflicts with %s; not changed"),
+                      bs_chord_system_conflict(chord)];
+        } else {
+            reason = [NSString stringWithUTF8String:
+                      bs_chord_validate(chord) ?:
+                      (bs_lang_is_zh() ? "不合法组合"
+                                       : "Invalid combination")];
+        }
+        [self setStatus:action text:reason color:[NSColor systemRedColor]];
+        return;
+    }
+    if ([self applyTableWithRollback:old action:action])
+        [self setStatus:action text:BS_L(@"已保存", @"Saved")
+                  color:[NSColor systemGreenColor]];
+}
+
+- (void)toggleUrlActions:(NSButton *)sender {
+    BOOL on = sender.state == NSControlStateValueOn;
+    BOOL ok = bs_url_actions_set_enabled(on);
+    bs_settings_log([NSString stringWithFormat:
+        @"url_actions_enabled set %d ok=%d via settings", on, ok]);
+    if (!ok) sender.state = on ? NSControlStateValueOff
+                                : NSControlStateValueOn;
+}
+- (void)refreshUrlToggle {
+    if (self.urlToggle)
+        self.urlToggle.state = bs_url_actions_enabled()
+            ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+- (void)resetDefaults:(id)sender {
+    (void)sender;
+    bs_hotkeys_reset_defaults(self.table);
+    int32_t statuses[BS_ACTION_COUNT];
+    bs_hotkeys_register_all(self.table, self.hotkeyCb, self.hotkeyCtx,
+                            statuses);
+    char path[1024];
+    if (bs_default_config_path(path, sizeof(path)) > 0)
+        bs_hotkeys_save_config(path, self.table);
+    [self refreshTitles];
+    for (int i = 0; i < BS_ACTION_COUNT; i++) {
+        if (statuses[i] != 0)
+            [self setStatus:i
+                       text:[NSString stringWithFormat:
+                             BS_L(@"默认键被其他程序占用(错误 %d)",
+                                  @"Default hotkey used by another app (error %d)"),
+                             statuses[i]]
+                      color:[NSColor systemOrangeColor]];
+        else
+            [self setStatus:i text:BS_L(@"已恢复默认", @"Reset to default")
+                      color:[NSColor systemGreenColor]];
+    }
+    if (self.onChange) self.onChange(self.table, self.changeCtx);
+}
+
+/* ---- 通用/标注/高级 ---- */
+- (void)refreshAutostart {
+    SMAppServiceStatus st = [SMAppService mainAppService].status;
+    BOOL on = st == SMAppServiceStatusEnabled ||
+              st == SMAppServiceStatusRequiresApproval;
+    if (self.autostartToggle)
+        self.autostartToggle.state = on ? NSControlStateValueOn
+                                        : NSControlStateValueOff;
+    if (self.autostartStatus) {
+        self.autostartStatus.stringValue =
+            st == SMAppServiceStatusEnabled
+                ? BS_L(@"已开启", @"On")
+            : st == SMAppServiceStatusRequiresApproval
+                ? BS_L(@"需在系统设置「登录项」批准",
+                       @"Needs approval in System Settings > Login Items")
+            : BS_L(@"未开启", @"Off"); /* NotRegistered/NotFound 同显未开启 */
+    }
+}
+- (void)toggleAutostart:(NSButton *)sender {
+    BOOL on = sender.state == NSControlStateValueOn;
+    NSError *err = nil;
+    BOOL ok = on
+        ? [[SMAppService mainAppService] registerAndReturnError:&err]
+        : [[SMAppService mainAppService] unregisterAndReturnError:&err];
+    bs_settings_log([NSString stringWithFormat:
+        @"autostart %@ ok=%d error=%@", on ? @"register" : @"unregister",
+        ok, err.localizedDescription ?: @"-"]);
+    [self refreshAutostart];
+}
+- (void)chooseSaveDir:(id)sender {
+    (void)sender;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseDirectories = YES;
+    panel.canChooseFiles = NO;
+    panel.allowsMultipleSelection = NO;
+    panel.canCreateDirectories = YES;
+    panel.directoryURL = [NSURL fileURLWithPath:bs_config_save_dir()];
+    panel.prompt = BS_L(@"选择", @"Choose");
+    __weak BSHotkeySettingsController *weak_c = self;
+    [panel beginSheetModalForWindow:self.window
+                  completionHandler:^(NSModalResponse r) {
+        if (r != NSModalResponseOK || !panel.URL) return;
+        NSString *dir = panel.URL.path;
+        BOOL ok = bs_config_set(@"save_dir", dir);
+        bs_settings_log([NSString stringWithFormat:
+            @"save_dir set %@ ok=%d via settings", dir, ok]);
+        [weak_c refreshGeneral];
+    }];
+}
+- (void)pickFormat:(NSButton *)sender {
+    NSString *v = sender.tag == 1 ? @"jpg" : @"png";
+    BOOL ok = bs_config_set(@"save_format", v);
+    bs_settings_log([NSString stringWithFormat:
+        @"save_format set %@ ok=%d via settings", v, ok]);
+    [self refreshGeneral];
+}
+- (void)pickDefaultAction:(NSButton *)sender {
+    NSString *v = sender.tag == 1 ? @"save"
+                : sender.tag == 2 ? @"pin" : @"copy";
+    BOOL ok = bs_config_set(@"default_action", v);
+    bs_settings_log([NSString stringWithFormat:
+        @"default_action set %@ ok=%d via settings", v, ok]);
+    [self refreshGeneral];
+}
+- (void)pickAnnotateColor:(NSButton *)sender {
+    BOOL ok = bs_config_set(@"annotate_color_index", @(sender.tag));
+    bs_settings_log([NSString stringWithFormat:
+        @"annotate_color_index set %ld ok=%d via settings",
+        (long)sender.tag, ok]);
+    [self refreshAnnotate];
+}
+- (void)pickAnnotateWidth:(NSButton *)sender {
+    BOOL ok = bs_config_set(@"annotate_width_index", @(sender.tag));
+    bs_settings_log([NSString stringWithFormat:
+        @"annotate_width_index set %ld ok=%d via settings",
+        (long)sender.tag, ok]);
+    [self refreshAnnotate];
+}
+- (void)pickAnnotateFill:(NSButton *)sender {
+    BOOL ok = bs_config_set(@"annotate_filled", @(sender.tag == 1));
+    bs_settings_log([NSString stringWithFormat:
+        @"annotate_filled set %ld ok=%d via settings",
+        (long)sender.tag, ok]);
+    [self refreshAnnotate];
+}
+- (void)openLog:(id)sender {
+    (void)sender;
+    NSString *path = [NSHomeDirectory()
+        stringByAppendingPathComponent:@"Library/Logs/BloodSnap.log"];
+    [[NSFileManager defaultManager] createFileAtPath:path contents:nil
+                                          attributes:nil];
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:path]];
+    bs_settings_log(@"open log via settings");
+}
+- (void)openRepo:(id)sender {
+    (void)sender;
+    [[NSWorkspace sharedWorkspace]
+        openURL:[NSURL URLWithString:@"https://github.com/waityan/bloodsnap"]];
+    bs_settings_log(@"open repo via settings");
+}
+- (void)refreshGeneral {
+    if (self.saveDirField)
+        self.saveDirField.stringValue = bs_config_save_dir();
+    BOOL jpg = bs_config_save_format_jpg();
+    for (NSButton *b in self.formatButtons)
+        b.state = (b.tag == (jpg ? 1 : 0)) ? NSControlStateValueOn
+                                           : NSControlStateValueOff;
+    int def = bs_default_overlay_action();
+    int defIdx = def == BS_OVERLAY_SAVE ? 1 : def == BS_OVERLAY_PIN ? 2 : 0;
+    for (NSButton *b in self.defaultButtons)
+        b.state = (b.tag == defIdx) ? NSControlStateValueOn
+                                    : NSControlStateValueOff;
+}
+- (void)refreshAnnotate {
+    int ci = 0, wi = 1; bool filled = false;
+    bs_annotate_defaults(&ci, &wi, &filled);
+    for (NSButton *b in self.colorButtons) {
+        BOOL sel = b.tag == ci;
+        b.layer.borderWidth = sel ? 2.5 : 1;
+        b.layer.borderColor = sel
+            ? [NSColor colorWithSRGBRed:0 green:0.4 blue:0.8 alpha:1].CGColor
+            : [NSColor separatorColor].CGColor;
+    }
+    for (NSButton *b in self.widthButtons)
+        b.state = (b.tag == wi) ? NSControlStateValueOn
+                                : NSControlStateValueOff;
+    for (NSButton *b in self.fillButtons)
+        b.state = (b.tag == (filled ? 1 : 0)) ? NSControlStateValueOn
+                                               : NSControlStateValueOff;
+}
+- (void)refreshAll {
+    [self refreshTitles];
+    [self refreshUrlToggle];
+    [self refreshAutostart];
+    [self refreshGeneral];
+    [self refreshAnnotate];
+    if (self.languageValue)
+        self.languageValue.stringValue = bs_lang_is_zh()
+            ? BS_L(@"中文（跟随系统）", @"Chinese (follows system)")
+            : BS_L(@"英文（跟随系统）", @"English (follows system)");
+}
+@end
+
+static BSHotkeySettingsController *g_settings = nil;
+/* 集成层自验用：证据模式下建窗但不激活/不置前（离屏渲染截图）。 */
+static bool g_settings_evidence_mode = false;
+
+static NSTextField *bs_settings_label(NSString *text, CGFloat x, CGFloat y,
+                                      CGFloat w, NSView *parent) {
+    NSTextField *l = [NSTextField labelWithString:text];
+    l.frame = NSMakeRect(x, y, w, 20);
+    l.font = [NSFont systemFontOfSize:13];
+    [parent addSubview:l];
+    return l;
+}
+static void bs_settings_section(NSString *title, CGFloat y, CGFloat width,
+                                NSView *parent) {
+    NSTextField *l = [NSTextField labelWithString:title];
+    l.frame = NSMakeRect(20, y, width - 40, 22);
+    l.font = [NSFont boldSystemFontOfSize:15];
+    [parent addSubview:l];
+    NSView *line = [[NSView alloc]
+        initWithFrame:NSMakeRect(20, y - 6, width - 40, 1)];
+    line.wantsLayer = YES;
+    line.layer.backgroundColor = [NSColor separatorColor].CGColor;
+    [parent addSubview:line];
+}
+static BSOpaqueButton *bs_settings_choice(NSString *title, CGFloat x,
+                                          CGFloat y, CGFloat w, NSInteger tag,
+                                          SEL action, id target,
+                                          NSView *parent) {
+    BSOpaqueButton *b = [BSOpaqueButton
+        buttonWithFrame:NSMakeRect(x, y, w, 28) title:title
+                 target:target action:action];
+    b.tag = tag;
+    b.font = [NSFont systemFontOfSize:13];
+    b.buttonType = NSButtonTypePushOnPushOff;
+    [parent addSubview:b];
+    return b;
+}
+
+void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
+                             void *hotkey_ctx,
+                             BSHotkeyChangeCallback on_change,
+                             void *change_ctx) {
+    if (!g_settings) g_settings = [[BSHotkeySettingsController alloc] init];
+    BSHotkeySettingsController *c = g_settings;
+    c.table = table;
+    c.hotkeyCb = hotkey_cb;
+    c.hotkeyCtx = hotkey_ctx;
+    c.onChange = on_change;
+    c.changeCtx = change_ctx;
+    if (c.window) {
+        [c refreshAll];
+        if (!g_settings_evidence_mode) {
+            [NSApp activateIgnoringOtherApps:YES];
+            [c.window makeKeyAndOrderFront:nil];
+        }
+        return;
+    }
+    CGFloat width = 560, docH = 1140;
+    NSWindow *window = [[NSWindow alloc]
+        initWithContentRect:NSMakeRect(0, 0, width, 760)
+                  styleMask:NSWindowStyleMaskTitled |
+                            NSWindowStyleMaskClosable
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    window.title = BS_L(@"BloodSnap 设置", @"BloodSnap Settings");
+    window.releasedWhenClosed = NO;
+    NSScrollView *scroll = [[NSScrollView alloc]
+        initWithFrame:NSMakeRect(0, 0, width, 760)];
+    scroll.hasVerticalScroller = YES;
+    scroll.autohidesScrollers = YES;
+    scroll.drawsBackground = NO;
+    NSView *content = [[NSView alloc]
+        initWithFrame:NSMakeRect(0, 0, width, docH)];
+    scroll.documentView = content;
+    window.contentView = scroll;
+    c.docView = content;
+
+    CGFloat y = docH - 44; /* 自上而下排版游标（行顶） */
+    NSTextField *title = [NSTextField
+        labelWithString:BS_L(@"BloodSnap 设置", @"BloodSnap Settings")];
+    title.frame = NSMakeRect(20, y, width - 40, 26);
+    title.font = [NSFont boldSystemFontOfSize:19];
+    [content addSubview:title];
+    y -= 30;
+    NSTextField *sub = [NSTextField labelWithString:
+        BS_L(@"所有修改即时生效并保存到配置文件。",
+             @"Changes take effect immediately and are saved to the config file.")];
+    sub.frame = NSMakeRect(20, y, width - 40, 18);
+    sub.font = [NSFont systemFontOfSize:12];
+    sub.textColor = [NSColor secondaryLabelColor];
+    [content addSubview:sub];
+
+    /* 1 快捷键 */
+    y -= 44;
+    bs_settings_section(BS_L(@"快捷键", @"Keyboard Shortcuts"), y, width, content);
+    y -= 28;
+    NSTextField *hint = [NSTextField labelWithString:
+        BS_L(@"点右侧按钮后按下新组合键即绑定；冲突会提示且不覆盖原键位。",
+             @"Click a button, then press the new combination. Conflicts are reported and the old hotkey is kept.")];
+    hint.frame = NSMakeRect(20, y - 14, width - 40, 32);
+    hint.font = [NSFont systemFontOfSize:12];
+    hint.textColor = [NSColor secondaryLabelColor];
+    hint.maximumNumberOfLines = 2;
+    hint.lineBreakMode = NSLineBreakByWordWrapping;
+    [content addSubview:hint];
+    y -= 34;
+    c.recorders = [NSMutableArray array];
+    c.statuses = [NSMutableArray array];
+    for (int i = 0; i < BS_ACTION_COUNT; i++) {
+        y -= 36;
+        bs_settings_label([NSString stringWithUTF8String:bs_action_name(i)],
+                          20, y + 4, 170, content);
+        BSHotkeyRecorderButton *btn =
+            [[BSHotkeyRecorderButton alloc] initWithFrame:
+                NSMakeRect(198, y + 2, 160, 28)];
+        btn.actionId = i;
+        __weak BSHotkeySettingsController *weak_c = c;
+        btn.onRecord = ^(int action, BSChord chord) {
+            [weak_c recordAction:action chord:chord];
+        };
+        [content addSubview:btn];
+        [c.recorders addObject:btn];
+        NSTextField *status = [NSTextField labelWithString:@""];
+        status.frame = NSMakeRect(368, y + 4, width - 388, 32);
+        status.font = [NSFont systemFontOfSize:11];
+        status.maximumNumberOfLines = 2;
+        status.lineBreakMode = NSLineBreakByWordWrapping;
+        [content addSubview:status];
+        [c.statuses addObject:status];
+    }
+    y -= 40;
+    BSOpaqueButton *reset = [BSOpaqueButton
+        buttonWithFrame:NSMakeRect(20, y, 150, 28)
+                  title:BS_L(@"恢复默认快捷键", @"Reset Hotkeys")
+                 target:c action:@selector(resetDefaults:)];
+    reset.font = [NSFont systemFontOfSize:13];
+    [content addSubview:reset];
+
+    /* 2 通用 */
+    y -= 52;
+    bs_settings_section(BS_L(@"通用", @"General"), y, width, content);
+    y -= 36;
+    NSButton *autostart = [NSButton
+        checkboxWithTitle:BS_L(@"开机自启", @"Launch at login")
+                   target:c action:@selector(toggleAutostart:)];
+    autostart.frame = NSMakeRect(20, y, 170, 22);
+    [content addSubview:autostart];
+    c.autostartToggle = autostart;
+    c.autostartStatus = bs_settings_label(@"", 198, y, width - 218, content);
+    c.autostartStatus.textColor = [NSColor secondaryLabelColor];
+    y -= 40;
+    bs_settings_label(BS_L(@"保存目录", @"Save Folder"), 20, y + 4, 170, content);
+    NSTextField *dirField = [[NSTextField alloc]
+        initWithFrame:NSMakeRect(198, y + 2, 222, 26)];
+    dirField.editable = NO;
+    dirField.selectable = YES;
+    dirField.font = [NSFont systemFontOfSize:12];
+    dirField.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    [content addSubview:dirField];
+    c.saveDirField = dirField;
+    BSOpaqueButton *choose = [BSOpaqueButton
+        buttonWithFrame:NSMakeRect(430, y + 1, 110, 28)
+                  title:BS_L(@"选择目录…", @"Choose…")
+                 target:c action:@selector(chooseSaveDir:)];
+    choose.font = [NSFont systemFontOfSize:13];
+    [content addSubview:choose];
+    y -= 40;
+    bs_settings_label(BS_L(@"保存格式", @"Save Format"), 20, y + 4, 170, content);
+    c.formatButtons = [NSMutableArray array];
+    [c.formatButtons addObject:bs_settings_choice(
+        @"PNG", 198, y, 84, 0, @selector(pickFormat:), c, content)];
+    [c.formatButtons addObject:bs_settings_choice(
+        @"JPG", 290, y, 84, 1, @selector(pickFormat:), c, content)];
+    NSTextField *jpgNote = bs_settings_label(
+        BS_L(@"JPG 质量 0.85", @"JPG quality 0.85"), 386, y + 4, 154, content);
+    jpgNote.font = [NSFont systemFontOfSize:12];
+    jpgNote.textColor = [NSColor secondaryLabelColor];
+    y -= 40;
+    bs_settings_label(BS_L(@"截图后默认动作", @"Default Action"),
+                      20, y + 4, 170, content);
+    c.defaultButtons = [NSMutableArray array];
+    NSArray<NSString *> *defNames = @[BS_L(@"复制", @"Copy"),
+                                      BS_L(@"保存", @"Save"),
+                                      BS_L(@"贴图", @"Pin")];
+    for (int i = 0; i < 3; i++)
+        [c.defaultButtons addObject:bs_settings_choice(
+            defNames[i], 198 + i * 92, y, 84, i,
+            @selector(pickDefaultAction:), c, content)];
+    y -= 26;
+    NSTextField *defNote = [NSTextField labelWithString:
+        BS_L(@"框选后按回车执行默认动作；工具条各按钮不变。",
+             @"Pressing Enter after selecting runs the default action; toolbar buttons are unchanged.")];
+    defNote.frame = NSMakeRect(198, y - 12, width - 218, 30);
+    defNote.font = [NSFont systemFontOfSize:12];
+    defNote.textColor = [NSColor secondaryLabelColor];
+    defNote.maximumNumberOfLines = 2;
+    defNote.lineBreakMode = NSLineBreakByWordWrapping;
+    [content addSubview:defNote];
+    y -= 24;
+
+    /* 3 标注 */
+    y -= 44;
+    bs_settings_section(BS_L(@"标注", @"Annotation"), y, width, content);
+    y -= 40;
+    bs_settings_label(BS_L(@"默认颜色", @"Default Color"), 20, y + 2, 170, content);
+    c.colorButtons = [NSMutableArray array];
+    for (int i = 0; i < ANN_PALETTE_COUNT; i++) {
+        NSButton *b = [[NSButton alloc]
+            initWithFrame:NSMakeRect(198 + i * 30, y, 24, 24)];
+        b.bordered = NO;
+        b.title = @"";
+        b.tag = i;
+        b.target = c;
+        b.action = @selector(pickAnnotateColor:);
+        AnnColor col = ANN_PALETTE[i];
+        b.wantsLayer = YES;
+        b.layer.backgroundColor = [NSColor colorWithRed:col.r/255.0
+            green:col.g/255.0 blue:col.b/255.0 alpha:1].CGColor;
+        b.layer.cornerRadius = 5;
+        b.layer.borderWidth = 1;
+        b.layer.borderColor = [NSColor separatorColor].CGColor;
+        [content addSubview:b];
+        [c.colorButtons addObject:b];
+    }
+    y -= 40;
+    bs_settings_label(BS_L(@"默认线宽", @"Default Width"), 20, y + 4, 170, content);
+    c.widthButtons = [NSMutableArray array];
+    for (int i = 0; i < ANN_WIDTHS_COUNT; i++)
+        [c.widthButtons addObject:bs_settings_choice(
+            [NSString stringWithFormat:@"%g", ANN_WIDTHS[i]],
+            198 + i * 56, y, 48, i, @selector(pickAnnotateWidth:),
+            c, content)];
+    y -= 40;
+    bs_settings_label(BS_L(@"矩形/椭圆", @"Rectangle / Ellipse"),
+                      20, y + 4, 170, content);
+    c.fillButtons = [NSMutableArray array];
+    [c.fillButtons addObject:bs_settings_choice(
+        BS_L(@"描边", @"Stroke"), 198, y, 84, 0,
+        @selector(pickAnnotateFill:), c, content)];
+    [c.fillButtons addObject:bs_settings_choice(
+        BS_L(@"填充", @"Fill"), 290, y, 84, 1,
+        @selector(pickAnnotateFill:), c, content)];
+
+    /* 4 高级 */
+    y -= 52;
+    bs_settings_section(BS_L(@"高级", @"Advanced"), y, width, content);
+    y -= 36;
+    NSButton *urlToggle = [NSButton
+        checkboxWithTitle:BS_L(@"允许 URL 动作触发（bloodsnap://action/…）",
+                               @"Allow URL actions (bloodsnap://action/…)")
+                   target:c action:@selector(toggleUrlActions:)];
+    urlToggle.frame = NSMakeRect(20, y, width - 40, 22);
+    [content addSubview:urlToggle];
+    c.urlToggle = urlToggle;
+    y -= 24;
+    NSTextField *risk = [NSTextField labelWithString:
+        BS_L(@"开启后其他 app/网页可通过 URL 触发截图，默认关；面板与设置 URL 不受此开关限制。",
+             @"When on, other apps and web pages can trigger captures via URL. Off by default; panel and settings URLs are not affected.")];
+    risk.frame = NSMakeRect(20, y - 16, width - 40, 34);
+    risk.font = [NSFont systemFontOfSize:12];
+    risk.textColor = [NSColor secondaryLabelColor];
+    risk.maximumNumberOfLines = 2;
+    risk.lineBreakMode = NSLineBreakByWordWrapping;
+    [content addSubview:risk];
+    y -= 44;
+    bs_settings_label(BS_L(@"界面语言", @"Language"), 20, y + 4, 170, content);
+    c.languageValue = bs_settings_label(@"", 198, y + 4, width - 218, content);
+    y -= 40;
+    BSOpaqueButton *openLog = [BSOpaqueButton
+        buttonWithFrame:NSMakeRect(20, y, 150, 28)
+                  title:BS_L(@"打开日志", @"Open Log")
+                 target:c action:@selector(openLog:)];
+    openLog.font = [NSFont systemFontOfSize:13];
+    [content addSubview:openLog];
+    y -= 52;
+    bs_settings_label(BS_L(@"关于", @"About"), 20, y + 4, 170, content);
+    NSTextField *about = bs_settings_label(
+        BS_L(@"BloodSnap 0.3.0 小截图工具", @"BloodSnap 0.3.0 screenshot tool"),
+        198, y + 4, width - 218, content);
+    about.font = [NSFont systemFontOfSize:13];
+    y -= 36;
+    BSOpaqueButton *repo = [BSOpaqueButton
+        buttonWithFrame:NSMakeRect(198, y, 342, 28)
+                  title:@"https://github.com/waityan/bloodsnap"
+                 target:c action:@selector(openRepo:)];
+    repo.font = [NSFont systemFontOfSize:13];
+    [content addSubview:repo];
+
+    c.window = window;
+    [c refreshAll];
+    [window center];
+    /* 打开时滚到顶部（文档视图原点在左下） */
+    [scroll.contentView scrollToPoint:NSMakePoint(0, docH)];
+    [scroll reflectScrolledClipView:scroll.contentView];
+    if (!g_settings_evidence_mode) {
+        [NSApp activateIgnoringOtherApps:YES];
+        [window makeKeyAndOrderFront:nil];
+    }
+}
+
+/* 集成自验：离屏渲染快捷键设置窗内容为 PNG，不激活不置前。
+   dark=0/1 深浅两档证据（按钮实色对比度核查）。 */
+bool bs_settings_render_evidence_dark(const char *path, BSHotkeyTable *table,
+                                      BSHotkeyCallback hotkey_cb,
+                                      void *hotkey_ctx, bool dark) {
+    g_settings_evidence_mode = true;
+    bs_show_hotkey_settings(table, hotkey_cb, hotkey_ctx, NULL, NULL);
+    g_settings_evidence_mode = false;
+    if (!g_settings || !g_settings.window) return false;
+    [g_settings refreshAll];
+    NSView *content = g_settings.docView ?: g_settings.window.contentView;
+    content.appearance = [NSAppearance appearanceNamed:
+        dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+    content.wantsLayer = YES;
+    content.layer.backgroundColor = dark
+        ? [NSColor colorWithSRGBRed:30/255.0 green:30/255.0 blue:32/255.0 alpha:1].CGColor
+        : [NSColor colorWithSRGBRed:236/255.0 green:236/255.0 blue:238/255.0 alpha:1].CGColor;
+    [content layoutSubtreeIfNeeded];
+    [content displayIfNeeded];
+    NSBitmapImageRep *rep =
+        [content bitmapImageRepForCachingDisplayInRect:content.bounds];
+    if (!rep) return false;
+    [content cacheDisplayInRect:content.bounds toBitmapImageRep:rep];
+    NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG
+                                    properties:@{}];
+    content.appearance = nil;
+    return png && [png writeToFile:[NSString stringWithUTF8String:path]
+                        atomically:YES];
+}
+bool bs_settings_render_evidence(const char *path, BSHotkeyTable *table,
+                                 BSHotkeyCallback hotkey_cb, void *hotkey_ctx) {
+    return bs_settings_render_evidence_dark(path, table, hotkey_cb,
+                                            hotkey_ctx, false);
+}
+
+/* 框选工具条离屏证据：忙碌彩色底图 + 选区 + 工具条，证明按钮实色不透底。
+   不建真浮层窗、不触发 TCC。 */
+@interface BSEvidenceBackdropView : NSView
+@end
+@implementation BSEvidenceBackdropView
+- (void)drawRect:(NSRect)dirty {
+    (void)dirty;
+    NSArray<NSColor *> *cols = @[
+        [NSColor systemRedColor], [NSColor systemOrangeColor],
+        [NSColor systemYellowColor], [NSColor systemGreenColor],
+        [NSColor systemBlueColor], [NSColor systemPurpleColor]];
+    CGFloat w = self.bounds.size.width / cols.count;
+    for (NSUInteger i = 0; i < cols.count; i++) {
+        [cols[i] setFill];
+        NSRectFill(NSMakeRect(i * w, 0, w + 1, self.bounds.size.height));
+    }
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont boldSystemFontOfSize:28],
+        NSForegroundColorAttributeName: [NSColor whiteColor]};
+    [BS_L(@"底图文字不应透过按钮 ABCDEFG 1234567890",
+         @"Backdrop text must not show through buttons ABCDEFG 1234567890")
+        drawAtPoint:NSMakePoint(24, self.bounds.size.height - 52)
+     withAttributes:attrs];
+    [BS_L(@"底图文字不应透过按钮 ABCDEFG 1234567890",
+         @"Backdrop text must not show through buttons ABCDEFG 1234567890")
+        drawAtPoint:NSMakePoint(24, 96) withAttributes:attrs];
+}
+@end
+bool bs_overlay_render_evidence(const char *path, bool dark) {
+    NSRect frame = NSMakeRect(0, 0, 760, 420);
+    BSEvidenceBackdropView *backdrop =
+        [[BSEvidenceBackdropView alloc] initWithFrame:frame];
+    BSOverlayView *overlay = [[BSOverlayView alloc] initWithFrame:frame];
+    overlay.appearance = [NSAppearance appearanceNamed:
+        dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+    overlay.selection = (BSRect){120, 70, 520, 240};
+    overlay.hasSelection = YES;
+    [backdrop addSubview:overlay];
+    [overlay layoutToolbar];
+    [backdrop layoutSubtreeIfNeeded];
+    [backdrop displayIfNeeded];
+    NSBitmapImageRep *rep =
+        [backdrop bitmapImageRepForCachingDisplayInRect:backdrop.bounds];
+    if (!rep) return false;
+    [backdrop cacheDisplayInRect:backdrop.bounds toBitmapImageRep:rep];
+    NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG
+                                    properties:@{}];
+    return png && [png writeToFile:[NSString stringWithUTF8String:path]
+                        atomically:YES];
+}

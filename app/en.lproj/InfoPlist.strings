@@ -1,0 +1,2 @@
+"NSScreenCaptureUsageDescription" = "BloodSnap needs Screen Recording permission to capture the region you select, run OCR, and scroll-capture. Screenshots are processed only on this Mac and never uploaded.";
+"NSAppleEventsUsageDescription" = "BloodSnap needs to scroll the page automatically during scroll capture.";

@@ -1,0 +1,32 @@
+Package {
+    name: "bloodsnap"
+    version: "0.3.0"
+    entry: "bloodsnap.main"
+    toolchain: "0.0.26"
+    ffi: Ffi {
+        symbols: ["bs_*", "bsocr_*", "ann_blood_*", "scs_*"]
+        macos: Link {
+            c_sources: [
+                "native/bs_geometry.c",
+                "native/bs_i18n.m",
+                "native/bs_hotkeys.c",
+                "native/bs_opaque_button.m",
+                "native/bs_shim.m",
+                "native/bs_app.m",
+                "native/pin_logic.c",
+                "native/pin_shim.m",
+                "native/annotate.c",
+                "native/annotate_blood_bridge.c",
+                "native/annotate_text_shim.m",
+                "native/bsocr_shim.m",
+                "native/ScrollCaptureShim.m"
+            ]
+            include_dirs: ["native"]
+            c_flags: ["-fobjc-arc", "-O2"]
+            libs: ["z"]
+            frameworks: ["AppKit", "Carbon", "ScreenCaptureKit", "Vision",
+                         "CoreGraphics", "CoreText", "ImageIO", "Foundation",
+                         "ApplicationServices", "ServiceManagement"]
+        }
+    }
+}

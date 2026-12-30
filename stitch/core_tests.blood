@@ -1,0 +1,477 @@
+namespace stitch
+
+// Property tests: synthetic frames built in-code. The page is text-like:
+// 16px lines (gap rows + body rows with per-line glyph cells), and each
+// content row encodes its page y in the first two pixels so the stitched
+// row sequence can be checked exact. Variants simulate real browser
+// frames: sub-pixel phase (vertical blend), quantization noise, and
+// hover/animation rows that change without scrolling.
+
+@overflow(wrap)
+priv fn hash64(v: u64) -> u64 {
+    let x = v * 2654435761
+    x = x ^ (x / 65536)
+    x * 2246822519
+}
+
+priv fn clamp255(v: i64) -> u8 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() }
+}
+
+priv fn test_row_bytes(w: u64, kind: u64, y: u64, periodic: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let line = y / 16
+    let ly = y % 16
+    let pattern_line = if periodic && y < 100 { 0 } else { line }
+    let index_y = if periodic && y < 100 { y % 16 } else { y }
+    for x in 0..w {
+        if kind == 1 {
+            out.push_bytes([30, 30, 90, 255])
+        } else if kind == 2 {
+            out.push_bytes([30, 90, 30, 255])
+        } else if x == 0 {
+            out.push_byte((index_y % 256).to_u8())
+            out.push_byte(((index_y / 256) % 256).to_u8())
+            out.push_byte(7)
+            out.push_byte(255)
+        } else if x == 1 {
+            out.push_bytes([200, 200, 200, 255])
+        } else {
+            let cell = x / 4
+            let hcell = hash64(pattern_line * 1000003 + cell * 40503) % 100
+            let body = ly >= 4 && ly <= 13
+            let edge = ly == 4 || ly == 13
+            let ink = body && hcell < if edge { 35 } else { 60 }
+            if ink {
+                out.push_bytes([50, 50, 60, 255])
+            } else {
+                out.push_bytes([245, 245, 245, 255])
+            }
+        }
+    }
+    out.into_vec()
+}
+
+// variant: 0 exact, 1 sub-pixel phase (50% vertical blend), 2 noise
+// +-12, 3 hover band + animation widget + bar clock, 4 phase + noise.
+priv fn test_frame_ex(offset: u64, periodic: bool, variant: u64, seed: u64,
+                      top: u64, bottom: u64, ch: u64) -> Vec<u8> {
+    let w: u64 = 64
+    let h = top + ch + bottom
+    let out = std.bytes.Bytes.new()
+    for r in 0..h {
+        let row: Vec<u8> = []
+        if r < top {
+            row = test_row_bytes(w, 1, r, periodic)
+            if variant == 3 && r >= top - 2 {
+                for x in 40..(40 + (seed % 4) * 4 + 4) {
+                    row[x * 4] = 255
+                    row[x * 4 + 1] = 255
+                    row[x * 4 + 2] = 0
+                }
+            }
+        } else if r >= top + ch {
+            row = test_row_bytes(w, 2, r, periodic)
+        } else {
+            let y = offset + (r - top)
+            if variant == 1 || variant == 4 {
+                let a = test_row_bytes(w, 0, y, periodic)
+                let b = test_row_bytes(w, 0, y + 1, periodic)
+                for i in 0..(w * 4) {
+                    row.push_byte(((a[i].to_u64() + b[i].to_u64()) / 2).to_u8())
+                }
+            } else {
+                row = test_row_bytes(w, 0, y, periodic)
+            }
+            if variant == 3 {
+                let cr = r - top
+                let hover_at = seed % 30
+                if cr >= hover_at && cr < hover_at + 12 {
+                    for x in 8..48 {
+                        row[x * 4] = clamp255(row[x * 4].to_i64() + 30)
+                        row[x * 4 + 1] = clamp255(row[x * 4 + 1].to_i64() - 20)
+                        row[x * 4 + 2] = clamp255(row[x * 4 + 2].to_i64() + 40)
+                    }
+                }
+                if cr >= 40 && cr < 52 {
+                    for x in 48..60 {
+                        row[x * 4] = ((seed * 67) % 256).to_u8()
+                        row[x * 4 + 1] = ((seed * 131) % 256).to_u8()
+                        row[x * 4 + 2] = 200
+                    }
+                }
+            }
+            if variant == 2 || variant == 4 {
+                for x in 0..w {
+                    let n = (hash64(seed * 10000019 + r * 1009 + x * 9176) % 25).to_i64() - 12
+                    row[x * 4] = clamp255(row[x * 4].to_i64() + n)
+                    row[x * 4 + 1] = clamp255(row[x * 4 + 1].to_i64() + n)
+                    row[x * 4 + 2] = clamp255(row[x * 4 + 2].to_i64() + n)
+                }
+            }
+        }
+        out.push_bytes(row)
+    }
+    out.into_vec()
+}
+
+// w=64 h=80 top=10 bottom=8 content=62.
+priv fn test_frame(offset: u64, periodic: bool) -> Vec<u8> {
+    test_frame_ex(offset, periodic, 0, 0, 10, 8, 62)
+}
+
+// w=64 h=240 top=20 bottom=16 content=204 (manual-follow geometry:
+// 5..120px steps and rollbacks fit inside the 60% search cap).
+priv fn test_frame_big(offset: u64, variant: u64, seed: u64) -> Vec<u8> {
+    test_frame_ex(offset, false, variant, seed, 20, 16, 204)
+}
+
+@overflow(wrap)
+priv fn lcg(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state / 4294967296
+}
+
+priv fn decoded_y(pixels: Vec<u8>, row: u64) -> u64 {
+    let at = row * 64 * 4
+    pixels[at].to_u64() + pixels[at + 1].to_u64() * 256
+}
+
+test "invariants over random scrolls" (seed: u64) {
+    for trial in 0..25 {
+        let state = seed * 1000 + trial + 1
+        let frames = 2 + lcg(mut state) % 7
+        let shifts: Vec<u64> = []
+        for i in 1..frames {
+            shifts.push(1 + lcg(mut state) % 40)
+        }
+        let stitcher = Stitcher.new(64, 80, move Options { min_overlap: 16, fixed_tol_permille: 0, min_step_px: 1 })
+        let offset: u64 = 0
+        let first = stitcher.push(test_frame(0, false), 0)
+        assert first.ok
+        for i in 0..shifts.len() {
+            offset += shifts[i]
+            let r = stitcher.push(test_frame(offset, false), shifts[i].to_i64())
+            assert r.ok
+            assert r.shift == shifts[i]
+            assert r.matched == r.overlap
+        }
+        let done = move stitcher.finish()
+        // Height identity: frame height + sum(shifts).
+        assert done.height == 80 + offset
+        // Bars may absorb a few gap rows under tolerant detection;
+        // pixels stay exact either way (checked below).
+        assert done.top >= 10 && done.top <= 16
+        assert done.bottom >= 8 && done.bottom <= 14
+        assert done.shifts.len() == shifts.len()
+        // Content rows are exactly page rows 0..offset+62, in order,
+        // no duplicates, no gaps (decoded from the index pixel).
+        for r in 0..(offset + 62) {
+            assert decoded_y(done.pixels, 10 + r) == r
+        }
+        // Bars exactly once: marker rows appear only in bar zones.
+        for r in 10..(done.height - 8) {
+            let at = r * 64 * 4
+            assert !(done.pixels[at] == 30 && done.pixels[at + 1] == 30 && done.pixels[at + 2] == 90)
+            assert !(done.pixels[at] == 30 && done.pixels[at + 1] == 90 && done.pixels[at + 2] == 30)
+        }
+    }
+}
+
+test "deterministic output" {
+    let heights: Vec<u64> = []
+    let sums: Vec<u64> = []
+    for run in 0..2 {
+        let stitcher = Stitcher.new(64, 80, move Options { min_overlap: 16 })
+        let a = stitcher.push(test_frame(0, false), 0)
+        let b = stitcher.push(test_frame(30, false), 30)
+        let c = stitcher.push(test_frame(75, false), 45)
+        assert a.ok && b.ok && c.ok
+        let done = move stitcher.finish()
+        heights.push(done.height)
+        let sum: u64 = 0
+        for i in 0..done.pixels.len() {
+            sum += done.pixels[i].to_u64()
+        }
+        sums.push(sum)
+    }
+    assert heights[0] == heights[1]
+    assert sums[0] == sums[1]
+    assert heights[0] == 80 + 75
+}
+
+test "end of scroll" {
+    let stitcher = Stitcher.new(64, 80, move Options { min_overlap: 16 })
+    let a = stitcher.push(test_frame(0, false), 0)
+    let b = stitcher.push(test_frame(40, false), 40)
+    // Scroll injected (hint 40) but page did not move.
+    let c = stitcher.push(test_frame(40, false), 40)
+    assert a.ok && b.ok && c.ok
+    assert c.ended
+    assert c.shift == 0
+    assert c.status == STATUS_UNCHANGED
+    let done = move stitcher.finish()
+    assert done.height == 80 + 40
+}
+
+test "periodic content needs hint" {
+    // Whole-period moves inside the periodic band look identical;
+    // displacement accumulates until unique rows enter the frame,
+    // then the cumulative hint resolves the total shift.
+    let stitcher = Stitcher.new(64, 80, move Options { min_overlap: 8 })
+    let a = stitcher.push(test_frame(0, true), 0)
+    let b = stitcher.push(test_frame(16, true), 16)
+    let c = stitcher.push(test_frame(32, true), 16)
+    let d = stitcher.push(test_frame(48, true), 16)
+    assert a.ok && b.ok && c.ok && d.ok
+    assert d.shift == 48
+    let done = move stitcher.finish()
+    assert done.height == 80 + 48
+    // Without hint: ambiguity is reported, not silently guessed.
+    let s2 = Stitcher.new(64, 80, move Options { min_overlap: 16 })
+    let f = s2.push(test_frame(0, true), -1)
+    let g = s2.push(test_frame(13, true), -1)
+    assert f.ok && g.ok
+    assert g.ambiguous
+}
+
+test "unalignable frame fails closed" {
+    let stitcher = Stitcher.new(64, 80, move Options { min_overlap: 16 })
+    let a = stitcher.push(test_frame(0, false), 0)
+    // Jump far beyond one viewport: no overlap to align on.
+    let b = stitcher.push(test_frame(500, false), -1)
+    assert a.ok
+    assert !b.ok
+    assert b.status == STATUS_ALIGN_FAILED
+    let done = move stitcher.finish()
+    assert done.height == 80
+}
+
+test "single frame" {
+    let stitcher = Stitcher.new(64, 80, move Options {})
+    let a = stitcher.push(test_frame(0, false), 0)
+    assert a.ok
+    let done = move stitcher.finish()
+    assert done.height == 80
+    assert done.pixels.len() == 64 * 80 * 4
+}
+
+test "alignment failure is retryable" {
+    // A mid-animation / overshoot frame fails to align but must not
+    // poison the stitcher: the caller scrolls back partway (or waits
+    // for settle) and feeds a frame at a smaller cumulative offset,
+    // which aligns against the same last accepted frame.
+    let stitcher = Stitcher.new(64, 80, move Options { min_overlap: 16 })
+    let a = stitcher.push(test_frame(0, false), 0)
+    let bad = stitcher.push(test_frame(500, false), 40)
+    assert a.ok
+    assert !bad.ok
+    // Retry at half the intended step: exact alignment, no gap/dup.
+    let retry = stitcher.push(test_frame(20, false), 20)
+    assert retry.ok
+    assert retry.shift == 20
+    assert retry.matched == retry.overlap
+    let next = stitcher.push(test_frame(55, false), 35)
+    assert next.ok
+    assert next.shift == 35
+    let done = move stitcher.finish()
+    assert done.height == 80 + 55
+    for r in 0..(55 + 62) {
+        assert decoded_y(done.pixels, 10 + r) == r
+    }
+}
+
+test "tolerant alignment over browser-like frames" {
+    // Sub-pixel phase / noise / hover+animation frames, no hints:
+    // the recovered displacement must stay exact.
+    let stitcher = Stitcher.new(64, 240, move Options { min_overlap: 16 })
+    let offsets: Vec<u64> = [0, 90, 150, 260, 330]
+    let variants: Vec<u64> = [0, 1, 2, 3, 4]
+    for i in 0..offsets.len() {
+        let r = stitcher.push(test_frame_big(offsets[i], variants[i], i + 1), -1)
+        assert r.ok
+        if i > 0 {
+            assert r.delta == (offsets[i] - offsets[i - 1]).to_i64()
+            assert r.appended == offsets[i] - offsets[i - 1]
+            assert r.score_permille >= 700
+        }
+        assert r.offset == offsets[i].to_i64()
+        assert r.height == 240 + offsets[i]
+    }
+    let done = move stitcher.finish()
+    assert done.height == 240 + 330
+    assert done.high_water == 330
+}
+
+test "manual follow random walk" (seed: u64) {
+    // Random small steps 5..120px with rollbacks and occasional
+    // too-fast jumps: height identity, no duplicate/gap rows, and the
+    // high-water height never retreats.
+    for trial in 0..25 {
+        let state = seed * 7919 + trial * 104729 + 13
+        let stitcher = Stitcher.new(64, 240, move Options { min_overlap: 16 })
+        let first = stitcher.push(test_frame_big(0, 0, 0), -1)
+        assert first.ok
+        let offset: i64 = 0
+        let anchor: i64 = 0
+        let hw: i64 = 0
+        let prev_height: u64 = 240
+        for step_i in 0..30 {
+            let step: i64 = if step_i == 0 {
+                40
+            } else if lcg(mut state) % 100 < 65 {
+                (5 + lcg(mut state) % 116).to_i64()
+            } else {
+                -(5 + lcg(mut state) % 56).to_i64()
+            }
+            let new_offset = if offset + step < 0 { 0 } else { offset + step }
+            if step_i % 7 == 3 {
+                // Too fast: jump beyond overlap, must fail closed and
+                // keep the anchor for recovery on the next frame.
+                let bad = stitcher.push(test_frame_big((anchor + 400).to_u64(), 0, 0), -1)
+                assert !bad.ok
+                assert bad.status == STATUS_ALIGN_FAILED
+                assert bad.offset == anchor
+                assert bad.height == prev_height
+            }
+            let r = stitcher.push(test_frame_big(new_offset.to_u64(), 0, 0), -1)
+            assert r.ok
+            let delta = new_offset - anchor
+            if delta == 0 {
+                assert r.status == STATUS_UNCHANGED
+            } else if delta < 8 && delta > -8 {
+                assert r.status == STATUS_SMALL_PENDING
+                assert r.offset == anchor
+                assert r.appended == 0
+            } else {
+                anchor = new_offset
+                if anchor > hw {
+                    hw = anchor
+                }
+                assert r.offset == anchor
+                if delta < 0 {
+                    assert r.status == STATUS_ROLLED_BACK
+                }
+            }
+            assert r.height == (240 + hw).to_u64()
+            assert r.height >= prev_height
+            prev_height = r.height
+            offset = new_offset
+        }
+        let flushed = stitcher.accept_pending()
+        assert flushed.ok
+        if offset != anchor {
+            anchor = offset
+            if anchor > hw {
+                hw = anchor
+            }
+        }
+        assert stitcher.height() == (240 + hw).to_u64()
+        assert stitcher.offset() == anchor
+        let done = move stitcher.finish()
+        assert done.height == (240 + hw).to_u64()
+        assert done.high_water == hw.to_u64()
+        let sum: u64 = 0
+        for i in 0..done.shifts.len() {
+            sum += done.shifts[i]
+        }
+        assert sum == hw.to_u64()
+        for r in 0..(hw.to_u64() + 204) {
+            assert decoded_y(done.pixels, 20 + r) == r
+        }
+    }
+}
+
+test "small movement accumulates and flushes" {
+    let stitcher = Stitcher.new(64, 80, move Options { min_overlap: 16 })
+    let a = stitcher.push(test_frame(0, false), -1)
+    let b = stitcher.push(test_frame(40, false), -1)
+    let c = stitcher.push(test_frame(45, false), -1)
+    assert a.ok && b.ok && c.ok
+    assert c.status == STATUS_SMALL_PENDING
+    assert c.delta == 5
+    assert c.height == 120
+    let flushed = stitcher.accept_pending()
+    assert flushed.ok
+    assert flushed.appended == 5
+    assert flushed.height == 125
+    let done = move stitcher.finish()
+    assert done.height == 125
+    // Accumulation across polls: 4px then 9px from the anchor.
+    let s2 = Stitcher.new(64, 80, move Options { min_overlap: 16 })
+    let f = s2.push(test_frame(0, false), -1)
+    let g = s2.push(test_frame(40, false), -1)
+    let h1 = s2.push(test_frame(44, false), -1)
+    let h2 = s2.push(test_frame(49, false), -1)
+    assert f.ok && g.ok && h1.ok && h2.ok
+    assert h1.status == STATUS_SMALL_PENDING
+    assert h2.delta == 9
+    assert h2.appended == 9
+    assert h2.height == 129
+}
+
+test "rollback keeps high water" {
+    let stitcher = Stitcher.new(64, 240, move Options { min_overlap: 16 })
+    let offsets: Vec<u64> = [0, 100, 60, 80, 130, 90]
+    let want_status: Vec<u64> = [STATUS_ACCEPTED, STATUS_ACCEPTED,
+        STATUS_ROLLED_BACK, STATUS_BELOW_HIGH_WATER, STATUS_ACCEPTED,
+        STATUS_ROLLED_BACK]
+    let want_height: Vec<u64> = [240, 340, 340, 340, 370, 370]
+    let want_appended: Vec<u64> = [0, 100, 0, 0, 30, 0]
+    for i in 0..offsets.len() {
+        let r = stitcher.push(test_frame_big(offsets[i], 0, 0), -1)
+        assert r.ok
+        assert r.status == want_status[i]
+        assert r.height == want_height[i]
+        assert r.appended == want_appended[i]
+        assert r.offset == offsets[i].to_i64()
+    }
+    // Finish while rolled back: height and bottom bar come from the
+    // high-water frame, content rows stay contiguous.
+    let done = move stitcher.finish()
+    assert done.height == 370
+    assert done.offset == 90
+    assert done.high_water == 130
+    for r in 0..(130 + 204) {
+        assert decoded_y(done.pixels, 20 + r) == r
+    }
+    let last = (done.height - 1) * 64 * 4
+    assert done.pixels[last] == 30 && done.pixels[last + 1] == 90
+}
+
+test "too fast then recover" {
+    let stitcher = Stitcher.new(64, 240, move Options { min_overlap: 16 })
+    let a = stitcher.push(test_frame_big(0, 0, 0), -1)
+    let b = stitcher.push(test_frame_big(60, 0, 0), -1)
+    let bad = stitcher.push(test_frame_big(500, 0, 0), -1)
+    assert a.ok && b.ok
+    assert !bad.ok
+    assert bad.status == STATUS_ALIGN_FAILED
+    assert bad.offset == 60
+    assert bad.height == 300
+    // User scrolls back into overlap: alignment recovers, no rows lost.
+    let c = stitcher.push(test_frame_big(90, 0, 0), -1)
+    assert c.ok
+    assert c.delta == 30
+    assert c.appended == 30
+    assert c.height == 330
+    let done = move stitcher.finish()
+    assert done.height == 330
+    for r in 0..(90 + 204) {
+        assert decoded_y(done.pixels, 20 + r) == r
+    }
+}
+
+test "static hover and animation do not append" {
+    let stitcher = Stitcher.new(64, 240, move Options { min_overlap: 16 })
+    let a = stitcher.push(test_frame_big(0, 0, 0), -1)
+    let b = stitcher.push(test_frame_big(80, 0, 0), -1)
+    let c = stitcher.push(test_frame_big(80, 3, 1), -1)
+    let d = stitcher.push(test_frame_big(80, 3, 2), -1)
+    assert a.ok && b.ok && c.ok && d.ok
+    assert c.status == STATUS_UNCHANGED && c.ended && c.appended == 0
+    assert d.status == STATUS_UNCHANGED && d.appended == 0
+    assert d.height == 320
+    let done = move stitcher.finish()
+    assert done.height == 320
+}

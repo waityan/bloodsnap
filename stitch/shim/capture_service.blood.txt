@@ -1,0 +1,30 @@
+// Blood binding for ScrollCaptureShim (integration snippet, not part
+// of the offline package build). In package.blood add:
+//
+//   ffi: Ffi {
+//       symbols: ["scs_*"]
+//       macos: Link {
+//           c_sources: ["shim/ScrollCaptureShim.m"]
+//           frameworks: ["ScreenCaptureKit", "CoreGraphics", "AppKit", "ApplicationServices"]
+//       }
+//   }
+//
+// Exact Ffi/Link field spelling per `blood guide ffi` at integration
+// time (pre-alpha: re-check against the pinned version).
+
+namespace capture
+
+@repr(transparent)
+pub struct Context {
+    priv raw: u64
+}
+
+extern service Shim {
+    fn permission_status() -> i32 = "scs_permission_status"
+    fn prompt_permissions() -> i32 = "scs_prompt_permissions"
+    fn create(x: f64, y: f64, w: f64, h: f64) -> Option<Context> = "scs_create"
+    fn destroy(ctx: Context) = "scs_destroy"
+    fn backing_scale(ctx: Context) -> f64 = "scs_backing_scale"
+    fn capture(ctx: Context, mut out: [u8], mut w: u32, mut h: u32) -> i32 = "scs_capture"
+    fn scroll(ctx: Context, dy_points: f64) -> i32 = "scs_scroll"
+}

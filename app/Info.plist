@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>BloodSnap</string>
+	<key>CFBundleDisplayName</key>
+	<string>BloodSnap</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.waityan.bloodsnap</string>
+	<key>CFBundleVersion</key>
+	<string>10</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.3.0</string>
+	<key>CFBundleExecutable</key>
+	<string>BloodSnap</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.waityan.bloodsnap</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>bloodsnap</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>zh-Hans</string>
+	</array>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>BloodSnap needs Screen Recording permission to capture the region you select, run OCR, and scroll-capture. Screenshots are processed only on this Mac and never uploaded.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>BloodSnap needs to scroll the page automatically during scroll capture.</string>
+</dict>
+</plist>
