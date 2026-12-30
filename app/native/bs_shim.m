@@ -8,6 +8,7 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <ServiceManagement/ServiceManagement.h>
 #include "bs_capture.h"
 #include "bs_esc.h"
@@ -15,6 +16,7 @@
 #import "bs_transient.h"
 #include "annotate.h"
 #import "bs_opaque_button.h"
+#include <malloc/malloc.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -23,6 +25,19 @@ extern void bs_app_log(const uint8_t *utf8, size_t len);
 static void bs_shim_log(NSString *msg) {
     const char *s = msg.UTF8String;
     bs_app_log((const uint8_t *)s, strlen(s));
+}
+
+/* 动作收尾内存回收：大块缓冲（拼接画布/帧环/OCR 缩放图/PNG）释放后
+   malloc 往往把页留在进程里，footprint 长期停在峰值（2026-12-30
+   实测跟拍取消后 Malloc Large dirty 40MB + reclaimable 205MB 不回落）。
+   异步 pressure relief 把空闲页还系统；只还已释放页，不碰在用内存。 */
+void bs_mem_relief(const char *reason) {
+    NSString *r = reason ? [NSString stringWithUTF8String:reason] : @"?";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        size_t returned = malloc_zone_pressure_relief(NULL, 0);
+        bs_shim_log([NSString stringWithFormat:
+            @"mem relief reason=%@ returned_bytes=%zu", r, returned]);
+    });
 }
 
 /* ================= 快捷键注册(Carbon) ================= */
@@ -433,11 +448,49 @@ SCContentFilter *bs_capture_filter(
                                    excludingWindows:excluded];
 }
 
+/* ================= 冻结帧（2026-12-30 用户令） =================
+   框选/OCR/滚动截屏选区触发瞬间先抓全屏冻结帧：浮层底图显示冻结
+   画面（压暗层下），选区产物从冻结帧裁切不再二次抓屏，触发后画面
+   再变也不影响产物。滚动截屏选区阶段冻结、开始跟拍后释放恢复实时。
+   面板等普通窗在触发时可见则进冻结帧（与旧抓图入图行为一致，
+   面板按钮路径先隐藏面板再派单的行为不变）。冻结帧用完即放：
+   产物裁切后/取消/跟拍开始/15s 过期兜底四路释放，占用进日志。 */
+static CGImageRef g_frozen_image = NULL;
+static uint32_t g_frozen_display = 0;
+static double g_frozen_scale = 1;
+static NSDate *g_frozen_at = nil;
+static BOOL g_frozen_pending = NO;
+static int g_frozen_gen = 0;
+static BOOL g_frozen_keep_for_product = NO;
+static void bs_overlay_apply_frozen(void); /* 浮层段实现 */
+
+static double bs_frozen_mb(CGImageRef img) {
+    if (!img) return 0;
+    return (double)CGImageGetWidth(img) * CGImageGetHeight(img) * 4
+        / 1048576.0;
+}
+void bs_frozen_release(const char *reason) {
+    if (!g_frozen_image && !g_frozen_pending) return;
+    bs_shim_log([NSString stringWithFormat:
+        @"frozen frame released reason=%s size=%zux%zu mb=%.1f pending=%d",
+        reason ?: "?",
+        g_frozen_image ? CGImageGetWidth(g_frozen_image) : 0,
+        g_frozen_image ? CGImageGetHeight(g_frozen_image) : 0,
+        bs_frozen_mb(g_frozen_image), g_frozen_pending]);
+    if (g_frozen_image) CGImageRelease(g_frozen_image);
+    g_frozen_image = NULL;
+    g_frozen_at = nil;
+    g_frozen_pending = NO;
+    g_frozen_gen++; /* 在途冻结回调作废 */
+    g_frozen_keep_for_product = NO;
+}
+
 /* ================= ScreenCaptureKit 抓图 ================= */
 
-static void bs_capture_display_rect(uint32_t display_id, BSRect rect_points,
-                                    double scale, NSString *context,
-                                    BSCaptureCallback cb, void *ctx) {
+typedef void (^BSImageCallback)(CGImageRef image, NSString *error);
+static void bs_capture_display_image(uint32_t display_id, BSRect rect_points,
+                                     double scale, NSString *context,
+                                     BSImageCallback cb) {
     /* 登记快照在调用线程（主线程）取，回调队列只读快照。 */
     NSDictionary<NSNumber *, NSString *> *snapshot =
         bs_transient_snapshot();
@@ -446,9 +499,7 @@ static void bs_capture_display_rect(uint32_t display_id, BSRect rect_points,
         if (error || !content) {
             NSString *msg = error.localizedDescription ?:
                 BS_L(@"无可共享内容", @"No shareable content");
-            dispatch_async(dispatch_get_main_queue(), ^{
-                cb(NULL, 0, msg.UTF8String, ctx);
-            });
+            dispatch_async(dispatch_get_main_queue(), ^{ cb(NULL, msg); });
             return;
         }
         SCDisplay *display = nil;
@@ -457,7 +508,7 @@ static void bs_capture_display_rect(uint32_t display_id, BSRect rect_points,
         if (!display) display = content.displays.firstObject;
         if (!display) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                cb(NULL, 0, bs_lang_is_zh() ? "找不到显示器" : "Display not found", ctx);
+                cb(NULL, BS_L(@"找不到显示器", @"Display not found"));
             });
             return;
         }
@@ -476,29 +527,90 @@ static void bs_capture_display_rect(uint32_t display_id, BSRect rect_points,
                                       configuration:config
                                   completionHandler:
             ^(CGImageRef image, NSError *cap_error) {
-            NSData *png = nil;
-            NSString *msg = nil;
-            if (image) {
-                NSBitmapImageRep *rep =
-                    [[NSBitmapImageRep alloc] initWithCGImage:image];
-                png = [rep representationUsingType:NSBitmapImageFileTypePNG
-                                        properties:@{}];
-                if (!png) msg = BS_L(@"PNG 编码失败", @"PNG encoding failed");
-            } else {
-                msg = cap_error.localizedDescription ?:
-                    BS_L(@"抓图失败", @"Capture failed");
-            }
+            /* image 归回调方所有（retain 后交主队列，回调内 release） */
+            CGImageRef kept = image ? CGImageRetain(image) : NULL;
+            NSString *msg = image ? nil
+                : (cap_error.localizedDescription ?:
+                   BS_L(@"抓图失败", @"Capture failed"));
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (png) cb(png.bytes, png.length, NULL, ctx);
-                else cb(NULL, 0, msg.UTF8String, ctx);
+                cb(kept, msg);
+                if (kept) CGImageRelease(kept);
             });
         }];
     }];
 }
 
+static void bs_capture_display_rect(uint32_t display_id, BSRect rect_points,
+                                    double scale, NSString *context,
+                                    BSCaptureCallback cb, void *ctx) {
+    bs_capture_display_image(display_id, rect_points, scale, context,
+        ^(CGImageRef image, NSString *error) {
+        NSData *png = nil;
+        NSString *msg = error;
+        if (image) {
+            NSBitmapImageRep *rep =
+                [[NSBitmapImageRep alloc] initWithCGImage:image];
+            png = [rep representationUsingType:NSBitmapImageFileTypePNG
+                                    properties:@{}];
+            if (!png) msg = BS_L(@"PNG 编码失败", @"PNG encoding failed");
+        }
+        if (png) cb(png.bytes, png.length, NULL, ctx);
+        else cb(NULL, 0, msg.UTF8String, ctx);
+    });
+}
+
+/* 选区产物优先从冻结帧裁切（触发瞬间画面）；冻结帧在途时短等
+   （用户极快确认/系统慢），超时或无冻结帧才实时抓屏兜底。 */
+static void bs_capture_rect_png_retry(uint32_t display_id, BSRect rect_points,
+                                      double scale, BSCaptureCallback cb,
+                                      void *ctx, int retries_left) {
+    BOOL frozen_fresh = g_frozen_image && g_frozen_display == display_id &&
+        g_frozen_at && -[g_frozen_at timeIntervalSinceNow] < 15;
+    if (frozen_fresh) {
+        BSIntRect px = bs_rect_to_pixels(rect_points, g_frozen_scale);
+        CGRect crop = CGRectMake(px.x, px.y, px.w, px.h);
+        crop = CGRectIntersection(crop, CGRectMake(0, 0,
+            CGImageGetWidth(g_frozen_image),
+            CGImageGetHeight(g_frozen_image)));
+        CGImageRef sub = CGRectIsEmpty(crop) ? NULL
+            : CGImageCreateWithImageInRect(g_frozen_image, crop);
+        NSData *png = nil;
+        if (sub) {
+            NSBitmapImageRep *rep =
+                [[NSBitmapImageRep alloc] initWithCGImage:sub];
+            png = [rep representationUsingType:NSBitmapImageFileTypePNG
+                                    properties:@{}];
+            CGImageRelease(sub);
+        }
+        bs_shim_log([NSString stringWithFormat:
+            @"capture from frozen frame crop=%.0f,%.0f %.0fx%.0f "
+            @"frozen_age_ms=%.0f frozen_mb=%.1f png_bytes=%lu",
+            crop.origin.x, crop.origin.y, crop.size.width,
+            crop.size.height,
+            -[g_frozen_at timeIntervalSinceNow] * 1000,
+            bs_frozen_mb(g_frozen_image),
+            (unsigned long)png.length]);
+        /* 浮层还开着时冻结帧继续作底图（诊断/二次确认），
+           浮层关闭路径负责释放；已关则裁切完即放。 */
+        if (!bs_overlay_is_open())
+            bs_frozen_release("product-cropped");
+        if (png) { cb(png.bytes, png.length, NULL, ctx); return; }
+        bs_shim_log(@"frozen crop failed, fallback live capture");
+    } else if (g_frozen_pending && g_frozen_display == display_id &&
+               retries_left > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     50 * NSEC_PER_MSEC),
+                       dispatch_get_main_queue(), ^{
+            bs_capture_rect_png_retry(display_id, rect_points, scale,
+                                      cb, ctx, retries_left - 1);
+        });
+        return;
+    }
+    bs_capture_display_rect(display_id, rect_points, scale, @"rect", cb, ctx);
+}
 void bs_capture_rect_png(uint32_t display_id, BSRect rect_points, double scale,
                          BSCaptureCallback cb, void *ctx) {
-    bs_capture_display_rect(display_id, rect_points, scale, @"rect", cb, ctx);
+    bs_capture_rect_png_retry(display_id, rect_points, scale, cb, ctx, 20);
 }
 
 static NSScreen *bs_screen_under_mouse(void) {
@@ -539,6 +651,11 @@ static double g_overlay_scale = 1;
 - (void)collectSnapTargetsForScreen:(NSScreen *)screen;
 /* 离屏证据:在选区左/上边显示吸附参考线 */
 - (void)showEvidenceSnapLines;
+/* 图层化渲染（内存优化）：冻结帧底图 + 压暗/边框/手柄/参考线
+   全走 CALayer，不再 drawRect 全屏 backing（旧版浮层关后 IOSurface
+   43MB 长期不回落，2026-12-30 实测）。状态变更后调 refreshOverlay。 */
+- (void)refreshOverlay;
+- (void)setFrozenImage:(CGImageRef)image scale:(double)scale;
 @end
 
 /* 吸附目标种类(日志/参考线用) */
@@ -564,6 +681,15 @@ enum { BS_SNAP_SCREEN = 0, BS_SNAP_VISIBLE = 1, BS_SNAP_WINDOW = 2 };
     BSPoint _dragStartDisplay; /* 新建选区起点(已吸附) */
     BOOL _startSnapXOn; int _startSnapXKind;
     BOOL _startSnapYOn; int _startSnapYKind;
+    /* 图层树：冻结帧/压暗四块/悬停/选区边框/八手柄/吸附线 */
+    CALayer *_frozenLayer;
+    CALayer *_dimLayers[4];
+    CALayer *_hoverLayer;
+    CALayer *_borderLayer;
+    CALayer *_handleLayers[8];
+    CALayer *_snapLayers[4];
+    NSTextField *_sizeLabel;
+    NSTextField *_hintLabel;
 }
 
 - (BOOL)acceptsFirstResponder { return YES; }
@@ -583,6 +709,81 @@ enum { BS_SNAP_SCREEN = 0, BS_SNAP_VISIBLE = 1, BS_SNAP_WINDOW = 2 };
 - (instancetype)initWithFrame:(NSRect)frame {
     if ((self = [super initWithFrame:frame])) {
         _dragHandle = -1;
+        self.wantsLayer = YES;
+        self.layer.backgroundColor = [NSColor clearColor].CGColor;
+        /* 冻结帧底图：contents 直用 SCK 的 IOSurface 图，不拷贝 */
+        _frozenLayer = [CALayer layer];
+        _frozenLayer.frame = self.bounds;
+        _frozenLayer.contentsGravity = kCAGravityResize;
+        _frozenLayer.zPosition = 0;
+        [self.layer addSublayer:_frozenLayer];
+        /* 压暗四块（选区外）：纯色层无 backing surface */
+        for (int i = 0; i < 4; i++) {
+            _dimLayers[i] = [CALayer layer];
+            _dimLayers[i].backgroundColor =
+                [NSColor colorWithWhite:0 alpha:0.35].CGColor;
+            _dimLayers[i].zPosition = 1;
+            [self.layer addSublayer:_dimLayers[i]];
+        }
+        _hoverLayer = [CALayer layer];
+        _hoverLayer.backgroundColor =
+            [NSColor colorWithWhite:1 alpha:0.12].CGColor;
+        _hoverLayer.borderColor = [NSColor systemBlueColor].CGColor;
+        _hoverLayer.borderWidth = 2;
+        _hoverLayer.zPosition = 2;
+        _hoverLayer.hidden = YES;
+        [self.layer addSublayer:_hoverLayer];
+        _borderLayer = [CALayer layer];
+        _borderLayer.borderColor = [NSColor systemBlueColor].CGColor;
+        _borderLayer.borderWidth = 1.5;
+        _borderLayer.zPosition = 3;
+        _borderLayer.hidden = YES;
+        [self.layer addSublayer:_borderLayer];
+        for (int i = 0; i < 8; i++) {
+            _handleLayers[i] = [CALayer layer];
+            _handleLayers[i].backgroundColor = [NSColor whiteColor].CGColor;
+            _handleLayers[i].borderColor =
+                [NSColor systemBlueColor].CGColor;
+            _handleLayers[i].borderWidth = 1;
+            _handleLayers[i].zPosition = 3;
+            _handleLayers[i].hidden = YES;
+            [self.layer addSublayer:_handleLayers[i]];
+        }
+        for (int i = 0; i < 4; i++) {
+            _snapLayers[i] = [CALayer layer];
+            _snapLayers[i].backgroundColor =
+                [NSColor colorWithSRGBRed:1 green:0.15 blue:0.55
+                                    alpha:1].CGColor;
+            _snapLayers[i].zPosition = 3;
+            _snapLayers[i].hidden = YES;
+            [self.layer addSublayer:_snapLayers[i]];
+        }
+        /* 尺寸提示（实色黑底白字，与旧 drawRect 同款） */
+        _sizeLabel = [NSTextField labelWithString:@""];
+        _sizeLabel.font = [NSFont monospacedDigitSystemFontOfSize:12
+            weight:NSFontWeightMedium];
+        _sizeLabel.textColor = [NSColor whiteColor];
+        _sizeLabel.drawsBackground = YES;
+        _sizeLabel.backgroundColor = [NSColor blackColor];
+        _sizeLabel.alignment = NSTextAlignmentCenter;
+        _sizeLabel.wantsLayer = YES;
+        _sizeLabel.layer.zPosition = 4;
+        _sizeLabel.hidden = YES;
+        [self addSubview:_sizeLabel];
+        /* 贴边提示（实色小条，左上角） */
+        _hintLabel = [NSTextField labelWithString:BS_L(
+            @"拖拽贴边吸附 · 按住 Option 临时禁用",
+            @"Edges snap while dragging · Hold Option to disable")];
+        _hintLabel.font = [NSFont systemFontOfSize:12];
+        _hintLabel.textColor = [NSColor whiteColor];
+        _hintLabel.drawsBackground = YES;
+        _hintLabel.backgroundColor = [NSColor blackColor];
+        _hintLabel.alignment = NSTextAlignmentCenter;
+        _hintLabel.wantsLayer = YES;
+        _hintLabel.layer.zPosition = 4;
+        _hintLabel.layer.cornerRadius = 6;
+        _hintLabel.layer.masksToBounds = YES;
+        [self addSubview:_hintLabel];
         self.toolbar = [NSMutableArray array];
         /* 左右顺序（2026-12-30 用户定）：取消在最左、复制（主按钮）
            在最右；回车=复制逻辑不变。 */
@@ -605,11 +806,97 @@ enum { BS_SNAP_SCREEN = 0, BS_SNAP_VISIBLE = 1, BS_SNAP_WINDOW = 2 };
             if (actions[i] == bs_default_overlay_action()) btn.bsPrimary = YES;
             btn.tag = actions[i];
             btn.hidden = YES;
+            btn.wantsLayer = YES;
+            btn.layer.zPosition = 5;
             [self addSubview:btn];
             [self.toolbar addObject:btn];
         }
+        [self refreshOverlay];
     }
     return self;
+}
+
+- (void)setFrozenImage:(CGImageRef)image scale:(double)scale {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _frozenLayer.contents = (__bridge id)image;
+    _frozenLayer.contentsScale = scale;
+    _frozenLayer.frame = self.bounds;
+    [CATransaction commit];
+}
+
+/* 按当前状态摆图层（替代旧 drawRect 全屏重绘） */
+- (void)refreshOverlay {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    NSRect b = self.bounds;
+    _frozenLayer.frame = b;
+    BOOL hasSel = self.hasSelection && bs_rect_is_valid(self.selection);
+    NSRect sel = hasSel ? [self viewRectFromDisplay:self.selection]
+                        : NSZeroRect;
+    if (hasSel) {
+        /* 压暗 = 选区外四块：下/上/左/右（视图左下原点） */
+        _dimLayers[0].frame = NSMakeRect(0, 0, b.size.width, sel.origin.y);
+        _dimLayers[1].frame = NSMakeRect(0, NSMaxY(sel), b.size.width,
+                                         b.size.height - NSMaxY(sel));
+        _dimLayers[2].frame = NSMakeRect(0, sel.origin.y, sel.origin.x,
+                                         sel.size.height);
+        _dimLayers[3].frame = NSMakeRect(NSMaxX(sel), sel.origin.y,
+                                         b.size.width - NSMaxX(sel),
+                                         sel.size.height);
+    } else {
+        _dimLayers[0].frame = b;
+        for (int i = 1; i < 4; i++) _dimLayers[i].frame = NSZeroRect;
+    }
+    _hoverLayer.hidden = hasSel || !self.hasHoverWindow;
+    if (!_hoverLayer.hidden)
+        _hoverLayer.frame = NSInsetRect(
+            [self viewRectFromDisplay:self.hoverWindow], 1, 1);
+    _borderLayer.hidden = !hasSel;
+    if (hasSel) _borderLayer.frame = NSInsetRect(sel, 0.5, 0.5);
+    CGFloat xs[3] = {sel.origin.x, sel.origin.x + sel.size.width / 2,
+                     sel.origin.x + sel.size.width};
+    CGFloat ys[3] = {sel.origin.y, sel.origin.y + sel.size.height / 2,
+                     sel.origin.y + sel.size.height};
+    int hi = 0;
+    for (int row = 0; row < 3; row++)
+        for (int col = 0; col < 3; col++) {
+            if (row == 1 && col == 1) continue;
+            _handleLayers[hi].hidden = !hasSel;
+            if (hasSel)
+                _handleLayers[hi].frame =
+                    NSMakeRect(xs[col] - 4, ys[row] - 4, 8, 8);
+            hi++;
+        }
+    for (int i = 0; i < 2; i++) {
+        _snapLayers[i].hidden = !_lineXOn[i];
+        if (_lineXOn[i])
+            _snapLayers[i].frame =
+                NSMakeRect(_lineX[i] - 0.5, 0, 1, b.size.height);
+        _snapLayers[2 + i].hidden = !_lineYOn[i];
+        if (_lineYOn[i])
+            _snapLayers[2 + i].frame = NSMakeRect(
+                0, b.size.height - _lineY[i] - 0.5, b.size.width, 1);
+    }
+    _sizeLabel.hidden = !hasSel;
+    if (hasSel) {
+        BSIntRect px = bs_rect_to_pixels(self.selection, g_overlay_scale);
+        _sizeLabel.stringValue =
+            [NSString stringWithFormat:@"%d × %d px", px.w, px.h];
+        NSSize size = [_sizeLabel sizeThatFits:NSMakeSize(400, 30)];
+        size.width += 8;
+        size.height = MAX(size.height, 18);
+        CGFloat ly = sel.origin.y + sel.size.height + 6;
+        if (ly + size.height > b.size.height - 4)
+            ly = sel.origin.y + sel.size.height - size.height - 6;
+        _sizeLabel.frame = NSMakeRect(sel.origin.x + 2, ly,
+                                      size.width, size.height);
+    }
+    NSSize hintSize = [_hintLabel sizeThatFits:NSMakeSize(600, 30)];
+    _hintLabel.frame = NSMakeRect(12,
+        b.size.height - hintSize.height - 24,
+        hintSize.width + 20, hintSize.height + 12);
+    [CATransaction commit];
 }
 
 
@@ -774,102 +1061,6 @@ static const char *bs_snap_kind_name(int kind) {
     }
 }
 
-- (void)drawRect:(NSRect)dirtyRect {
-    (void)dirtyRect;
-    /* 全屏压暗,选区挖空 */
-    NSBezierPath *dim = [NSBezierPath bezierPathWithRect:self.bounds];
-    if (self.hasSelection && bs_rect_is_valid(self.selection)) {
-        [dim appendBezierPathWithRect:[self viewRectFromDisplay:self.selection]];
-        dim.windingRule = NSWindingRuleEvenOdd;
-    }
-    [[NSColor colorWithWhite:0 alpha:0.35] setFill];
-    [dim fill];
-
-    if (!self.hasSelection && self.hasHoverWindow) {
-        NSRect r = [self viewRectFromDisplay:self.hoverWindow];
-        [[NSColor colorWithWhite:1 alpha:0.12] setFill];
-        NSRectFill(r);
-        [[NSColor systemBlueColor] setStroke];
-        NSBezierPath *p = [NSBezierPath bezierPathWithRect:NSInsetRect(r, 1, 1)];
-        p.lineWidth = 2;
-        [p stroke];
-    }
-    if (self.hasSelection && bs_rect_is_valid(self.selection)) {
-        NSRect r = [self viewRectFromDisplay:self.selection];
-        [[NSColor systemBlueColor] setStroke];
-        NSBezierPath *p = [NSBezierPath bezierPathWithRect:NSInsetRect(r, 0.5, 0.5)];
-        p.lineWidth = 1.5;
-        [p stroke];
-        /* 八手柄 */
-        CGFloat xs[3] = {r.origin.x, r.origin.x + r.size.width / 2,
-                         r.origin.x + r.size.width};
-        CGFloat ys[3] = {r.origin.y, r.origin.y + r.size.height / 2,
-                         r.origin.y + r.size.height};
-        [[NSColor whiteColor] setFill];
-        [[NSColor systemBlueColor] setStroke];
-        for (int row = 0; row < 3; row++)
-            for (int col = 0; col < 3; col++) {
-                if (row == 1 && col == 1) continue;
-                NSRect h = NSMakeRect(xs[col] - 4, ys[row] - 4, 8, 8);
-                NSBezierPath *hp = [NSBezierPath bezierPathWithRect:h];
-                [hp fill];
-                [hp stroke];
-            }
-        /* 尺寸提示:点 + 像素 */
-        BSIntRect px = bs_rect_to_pixels(self.selection, g_overlay_scale);
-        NSString *label = [NSString stringWithFormat:@"%d × %d px",
-                           px.w, px.h];
-        NSDictionary *attrs = @{
-            NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:12
-                                                                  weight:NSFontWeightMedium],
-            NSForegroundColorAttributeName: [NSColor whiteColor],
-            NSBackgroundColorAttributeName: [NSColor colorWithWhite:0 alpha:1.0], /* 实色 */
-        };
-        NSSize size = [label sizeWithAttributes:attrs];
-        CGFloat ly = r.origin.y + r.size.height + 6;
-        if (ly + size.height > self.bounds.size.height - 4)
-            ly = r.origin.y + r.size.height - size.height - 6;
-        [label drawAtPoint:NSMakePoint(r.origin.x + 2, ly) withAttributes:attrs];
-    }
-    /* 吸附参考线：实色细线贯穿浮层（品红，与选区蓝边区分） */
-    [[NSColor colorWithSRGBRed:1 green:0.15 blue:0.55 alpha:1] setStroke];
-    for (int i = 0; i < 2; i++) {
-        if (_lineXOn[i]) {
-            NSBezierPath *p = [NSBezierPath bezierPath];
-            p.lineWidth = 1;
-            [p moveToPoint:NSMakePoint(_lineX[i], 0)];
-            [p lineToPoint:NSMakePoint(_lineX[i],
-                                       self.bounds.size.height)];
-            [p stroke];
-        }
-        if (_lineYOn[i]) {
-            CGFloat vy = self.bounds.size.height - _lineY[i];
-            NSBezierPath *p = [NSBezierPath bezierPath];
-            p.lineWidth = 1;
-            [p moveToPoint:NSMakePoint(0, vy)];
-            [p lineToPoint:NSMakePoint(self.bounds.size.width, vy)];
-            [p stroke];
-        }
-    }
-    /* 贴边提示（实色小条，左上角） */
-    NSString *hint = BS_L(@"拖拽贴边吸附 · 按住 Option 临时禁用",
-                          @"Edges snap while dragging · Hold Option to disable");
-    NSDictionary *hintAttrs = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:12],
-        NSForegroundColorAttributeName: [NSColor whiteColor],
-    };
-    NSSize hintSize = [hint sizeWithAttributes:hintAttrs];
-    NSRect pill = NSMakeRect(12, self.bounds.size.height - hintSize.height - 24,
-                             hintSize.width + 20, hintSize.height + 12);
-    NSBezierPath *pillPath = [NSBezierPath bezierPathWithRoundedRect:pill
-                                                             xRadius:6
-                                                             yRadius:6];
-    [[NSColor colorWithWhite:0 alpha:1.0] setFill];
-    [pillPath fill];
-    [hint drawAtPoint:NSMakePoint(pill.origin.x + 10, pill.origin.y + 6)
-       withAttributes:hintAttrs];
-}
-
 /* 悬停窗口:CGWindowList 前到后,取含鼠标的第一个普通窗口( bounds 无需 TCC) */
 - (void)updateHoverWindow:(NSPoint)viewPoint {
     self.hasHoverWindow = NO;
@@ -912,7 +1103,7 @@ static const char *bs_snap_kind_name(int kind) {
     if (_dragHandle != -1) return;
     [self updateHoverWindow:[self convertPoint:event.locationInWindow
                                       fromView:nil]];
-    [self setNeedsDisplay:YES];
+    [self refreshOverlay];
 }
 
 - (void)mouseDown:(NSEvent *)event {
@@ -1096,7 +1287,7 @@ static const char *bs_snap_kind_name(int kind) {
         self.selection = proposed;
     }
     [self layoutToolbar];
-    [self setNeedsDisplay:YES];
+    [self refreshOverlay];
 }
 
 - (void)rightMouseDown:(NSEvent *)event {
@@ -1119,7 +1310,7 @@ static const char *bs_snap_kind_name(int kind) {
     _dragHandle = -1;
     [self.window makeFirstResponder:self]; /* 回车直达浮层 */
     [self layoutToolbar];
-    [self setNeedsDisplay:YES];
+    [self refreshOverlay];
 }
 
 - (void)finishWithAction:(int)action {
@@ -1134,6 +1325,19 @@ static const char *bs_snap_kind_name(int kind) {
     BSRect rect = self.hasSelection ? self.selection : (BSRect){0, 0, 0, 0};
     BSOverlayCallback cb = g_overlay_cb;
     void *ctx = g_overlay_ctx;
+    /* 产物类出口保留冻结帧待裁切；取消/滚动截屏（进跟拍恢复实时）
+       在 close 内释放。保留的冻结帧 15s 过期兜底释放防泄漏。 */
+    g_frozen_keep_for_product =
+        action != BS_OVERLAY_CANCEL && action != BS_OVERLAY_LONG;
+    if (g_frozen_keep_for_product) {
+        int gen = g_frozen_gen;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     15 * NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{
+            if (gen == g_frozen_gen && !bs_overlay_is_open())
+                bs_frozen_release("product-timeout");
+        });
+    }
     bs_overlay_close();
     if (cb) cb(action, rect, g_overlay_display_id, g_overlay_scale, ctx);
 }
@@ -1180,14 +1384,14 @@ static const char *bs_snap_kind_name(int kind) {
             self.selection = bs_rect_nudge(self.selection, dx, dy,
                                            [self displayBounds]);
             [self layoutToolbar];
-            [self setNeedsDisplay:YES];
+            [self refreshOverlay];
             return;
         }
         case 51: /* Delete 清除选区重选 */
             [self clearSnapLines];
             self.hasSelection = NO;
             [self layoutToolbar];
-            [self setNeedsDisplay:YES];
+            [self refreshOverlay];
             return;
         default:
             [super keyDown:event];
@@ -1201,20 +1405,36 @@ bool bs_overlay_has_selection(void) {
 }
 
 /* 所有出口(复制/保存/贴图/标注/OCR/滚动/取消/Esc/URL cancel/
-   重触发重开)统一走此复位:窗口下屏 + 全部状态清零。 */
+   重触发重开)统一走此复位:窗口销毁 + 全部状态清零。
+   内存优化：contentView 置 nil + close 真释放图层/backing，
+   不再只 orderOut 留窗（旧版 IOSurface 43MB 关后不回落）。 */
 void bs_overlay_close(void) {
     if (!g_overlay_panel) return;
     bs_shim_log([NSString stringWithFormat:
         @"overlay closed windowNumber=%ld visible=%d key=%d",
         (long)g_overlay_panel.windowNumber,
         g_overlay_panel.isVisible, g_overlay_panel.isKeyWindow]);
-    [g_overlay_panel orderOut:nil];
-    bs_transient_unmark(g_overlay_panel);
+    NSPanel *panel = g_overlay_panel;
+    [g_overlay_view setFrozenImage:NULL scale:1];
+    [panel orderOut:nil];
+    bs_transient_unmark(panel);
+    panel.contentView = nil;
+    [panel close];
     g_overlay_panel = nil;
     g_overlay_view = nil;
     g_overlay_cb = NULL;
     g_overlay_ctx = NULL;
+    if (!g_frozen_keep_for_product)
+        bs_frozen_release("overlay-closed");
     bs_esc_state_changed();
+    bs_mem_relief("overlay-closed");
+}
+
+/* 冻结帧到达后贴到浮层底图（压暗层下） */
+static void bs_overlay_apply_frozen(void) {
+    if (g_overlay_view && g_frozen_image)
+        [g_overlay_view setFrozenImage:g_frozen_image
+                                 scale:g_frozen_scale];
 }
 
 /* 浮层 panel 子类:无边框也要能成为 key window 收 Esc/回车。 */
@@ -1273,6 +1493,35 @@ bool bs_overlay_show(BSOverlayCallback cb, void *ctx) {
     g_overlay_view = view;
     bs_transient_mark(panel, @"overlay"); /* 临时窗：抓屏排除 */
     [view collectSnapTargetsForScreen:screen]; /* 贴边吸附目标边 */
+    /* 触发瞬间冻结全屏（浮层上屏前发起抓帧，filter 排除浮层自身；
+       面板/设置/贴图等普通窗按旧行为进帧）。帧到后贴底图，
+       产物从冻结帧裁切。抓帧失败则退回旧行为（透明浮层+实时抓）。 */
+    bs_frozen_release("new-overlay");
+    g_frozen_display = g_overlay_display_id;
+    g_frozen_scale = g_overlay_scale;
+    g_frozen_pending = YES;
+    int frozen_gen = ++g_frozen_gen;
+    NSDate *frozen_t0 = [NSDate date];
+    BSRect full = {0, 0, screen.frame.size.width,
+                   screen.frame.size.height};
+    bs_capture_display_image(g_overlay_display_id, full, g_overlay_scale,
+        @"freeze", ^(CGImageRef image, NSString *error) {
+        if (frozen_gen != g_frozen_gen) return; /* 已取消/重开 */
+        g_frozen_pending = NO;
+        if (!image) {
+            bs_shim_log([NSString stringWithFormat:
+                @"frozen frame failed error=%@ fallback=live", error]);
+            return;
+        }
+        g_frozen_image = CGImageRetain(image);
+        g_frozen_at = [NSDate date];
+        bs_shim_log([NSString stringWithFormat:
+            @"frozen frame captured size=%zux%zu mb=%.1f elapsed_ms=%.0f",
+            CGImageGetWidth(image), CGImageGetHeight(image),
+            bs_frozen_mb(image),
+            -[frozen_t0 timeIntervalSinceNow] * 1000]);
+        bs_overlay_apply_frozen();
+    });
     [NSApp activateIgnoringOtherApps:YES]; /* 合作式激活,成败不依赖它 */
     [panel orderFrontRegardless];
     [panel makeKeyAndOrderFront:nil];
@@ -1369,7 +1618,8 @@ static void bs_settings_log(NSString *msg) {
 }
 @end
 
-@interface BSHotkeySettingsController : NSObject
+static void bs_settings_destroy(void);
+@interface BSHotkeySettingsController : NSObject <NSWindowDelegate>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSView *docView;
 @property (nonatomic, strong) NSScrollView *scrollView;
@@ -1395,6 +1645,15 @@ static void bs_settings_log(NSString *msg) {
 @end
 
 @implementation BSHotkeySettingsController
+
+/* 红叉关闭后销毁控制器+窗口（异步，避开 close 通知期 dealloc） */
+- (void)windowWillClose:(NSNotification *)note {
+    (void)note;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        bs_settings_destroy();
+        bs_esc_state_changed();
+    });
+}
 
 - (void)refreshTitles {
     for (int i = 0; i < BS_ACTION_COUNT; i++) {
@@ -1600,6 +1859,8 @@ static void bs_settings_log(NSString *msg) {
     BOOL ok = bs_config_set(@"ocr_keepwarm", @(on));
     bs_settings_log([NSString stringWithFormat:
         @"ocr_keepwarm set %d ok=%d via settings", on, ok]);
+    extern void bsocr_keepwarm_reschedule(void);
+    bsocr_keepwarm_reschedule(); /* 开关即时生效，不等下一周期 */
     [self refreshOCR];
 }
 - (void)warmNow:(id)sender {
@@ -1701,6 +1962,21 @@ static BSHotkeySettingsController *g_settings = nil;
 /* 集成层自验用：证据模式下建窗但不激活/不置前（离屏渲染截图）。 */
 static bool g_settings_evidence_mode = false;
 
+/* 设置窗关即销毁（内存优化）：旧版控制器+窗口常驻，图层/backing
+   关闭后仍占 footprint；重开走 bs_show_hotkey_settings 重建。 */
+static void bs_settings_destroy(void) {
+    if (!g_settings) return;
+    NSWindow *window = g_settings.window;
+    g_settings = nil;
+    if (window) {
+        window.delegate = nil;
+        [window orderOut:nil];
+        window.contentView = nil;
+        [window close];
+    }
+    bs_mem_relief("settings-closed");
+}
+
 static NSTextField *bs_settings_label(NSString *text, CGFloat x, CGFloat y,
                                       CGFloat w, NSView *parent) {
     NSTextField *l = [NSTextField labelWithString:text];
@@ -1796,7 +2072,7 @@ int bs_settings_esc(void) {
             return 1;
         }
     }
-    [g_settings.window orderOut:nil];
+    bs_settings_destroy();
     bs_esc_state_changed();
     return 2;
 }
@@ -1830,6 +2106,7 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
                     backing:NSBackingStoreBuffered
                       defer:NO];
     window.title = BS_L(@"BloodSnap 设置", @"BloodSnap Settings");
+    window.delegate = c;
     window.releasedWhenClosed = NO;
     /* 固定尺寸：内容按 560 宽排版，防真窗被 resize 后内容挤出/留白。 */
     window.minSize = window.frame.size;
@@ -2087,7 +2364,7 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
     y -= 52;
     bs_settings_label(BS_L(@"关于", @"About"), 20, y + 4, 170, content);
     NSTextField *about = bs_settings_label(
-        BS_L(@"BloodSnap 0.3.4 小截图工具", @"BloodSnap 0.3.4 screenshot tool"),
+        BS_L(@"BloodSnap 0.3.5 小截图工具", @"BloodSnap 0.3.5 screenshot tool"),
         198, y + 4, width - 218, content);
     about.font = [NSFont systemFontOfSize:13];
     y -= 36;
@@ -2137,8 +2414,10 @@ bool bs_settings_render_evidence_dark(const char *path, BSHotkeyTable *table,
     NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG
                                     properties:@{}];
     content.appearance = nil;
-    return png && [png writeToFile:[NSString stringWithUTF8String:path]
-                        atomically:YES];
+    BOOL ok = png && [png writeToFile:[NSString stringWithUTF8String:path]
+                           atomically:YES];
+    bs_settings_destroy(); /* 证据窗不常驻 */
+    return ok;
 }
 bool bs_settings_render_evidence(const char *path, BSHotkeyTable *table,
                                  BSHotkeyCallback hotkey_cb, void *hotkey_ctx) {
@@ -2186,6 +2465,7 @@ bool bs_overlay_render_evidence(const char *path, bool dark) {
     [overlay showEvidenceSnapLines]; /* 吸附参考线证据 */
     [backdrop addSubview:overlay];
     [overlay layoutToolbar];
+    [overlay refreshOverlay];
     [backdrop layoutSubtreeIfNeeded];
     [backdrop displayIfNeeded];
     NSBitmapImageRep *rep =

@@ -372,50 +372,87 @@ int bsocr_warm_up(void) {
 }
 
 /* 保温心跳（同步 OCRSnap 治「用着用着卡 30-60s」）：常驻每 120s
-   空跑同配置 OCR 保编译产物常驻；单次 >5s（冷编译）后心跳加密
-   30s 持续 10 分钟。config: ocr_keepwarm(默认开)/
-   ocr_keepwarm_interval(秒，默认120，下限30)。 */
+   空跑同配置 OCR 保编译产物常驻；成功但单次 >5s（冷编译）后心跳
+   加密 30s 持续 10 分钟。config: ocr_keepwarm(默认开)/
+   ocr_keepwarm_interval(秒，默认120，下限30)。
+   CPU 优化（2026-12-30）：①不再 5s 轮询查到期，改一次性定时器
+   精确调度 + tolerance 让系统合并唤醒；②失败（rc!=0）不再进
+   30s 加密死循环——旧版 Vision 报错时每 30s 空跑 9-19s，
+   空闲 CPU 冲到 ~3%；改指数退避 30→60→120→300s 封顶，
+   成功清零；③首热启动后 3s 异步跑，不再主线程同步阻塞启动。 */
 static NSTimer *g_bsocr_keepwarm_timer = nil;
 static NSDate *g_bsocr_adaptive_until = nil;
+static int g_bsocr_keepwarm_failures = 0;
+extern void bs_mem_relief(const char *reason);
+static void bsocr_keepwarm_schedule(double delay);
 static void bsocr_keepwarm_tick(void) {
-    if (!bsocr_config_bool(@"ocr_keepwarm", YES)) return;
+    if (!bsocr_config_bool(@"ocr_keepwarm", YES)) {
+        /* 关着也留一个慢检查，config 改开后最迟一个周期恢复；
+           设置页开关走 bsocr_keepwarm_reschedule 即时生效。 */
+        bsocr_keepwarm_schedule(120);
+        return;
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSDate *t0 = [NSDate date];
         int rc = bsocr_warm_up();
         double ms = -[t0 timeIntervalSinceNow] * 1000;
         BOOL adaptive = g_bsocr_adaptive_until &&
             [g_bsocr_adaptive_until timeIntervalSinceNow] > 0;
-        if (ms > 5000 && !adaptive) {
-            g_bsocr_adaptive_until =
-                [NSDate dateWithTimeIntervalSinceNow:600];
-            adaptive = YES;
-            bsocr_log(@"ocr keepwarm cold compile detected, "
-                      @"adaptive 30s for 10min");
+        double next_delay;
+        if (rc != 0) {
+            g_bsocr_keepwarm_failures++;
+            int shift = MIN(g_bsocr_keepwarm_failures - 1, 4);
+            next_delay = MIN(30.0 * (1 << shift), 300.0);
+            bsocr_log([NSString stringWithFormat:
+                @"ocr keepwarm rc=%d elapsed_ms=%.0f failures=%d "
+                @"backoff_s=%.0f", rc, ms,
+                g_bsocr_keepwarm_failures, next_delay]);
+        } else {
+            g_bsocr_keepwarm_failures = 0;
+            if (ms > 5000 && !adaptive) {
+                g_bsocr_adaptive_until =
+                    [NSDate dateWithTimeIntervalSinceNow:600];
+                adaptive = YES;
+                bsocr_log(@"ocr keepwarm cold compile detected, "
+                          @"adaptive 30s for 10min");
+            }
+            next_delay = adaptive ? 30
+                : MAX(30, bsocr_config_double(
+                      @"ocr_keepwarm_interval", 120));
+            bsocr_log([NSString stringWithFormat:
+                @"ocr keepwarm rc=%d elapsed_ms=%.0f adaptive=%d",
+                rc, ms, adaptive]);
+            /* 保温顺带回收空闲 malloc 页，footprint 不停在峰值 */
+            bs_mem_relief("keepwarm");
         }
-        bsocr_log([NSString stringWithFormat:
-            @"ocr keepwarm rc=%d elapsed_ms=%.0f adaptive=%d",
-            rc, ms, adaptive]);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            bsocr_keepwarm_schedule(next_delay);
+        });
     });
+}
+static void bsocr_keepwarm_schedule(double delay) {
+    if (g_bsocr_keepwarm_timer) {
+        [g_bsocr_keepwarm_timer invalidate];
+        g_bsocr_keepwarm_timer = nil;
+    }
+    g_bsocr_keepwarm_timer = [NSTimer
+        scheduledTimerWithTimeInterval:delay repeats:NO
+        block:^(NSTimer *timer) {
+            (void)timer;
+            g_bsocr_keepwarm_timer = nil;
+            bsocr_keepwarm_tick();
+        }];
+    /* tolerance 让系统合并唤醒，空闲不频繁醒 CPU */
+    g_bsocr_keepwarm_timer.tolerance = MIN(delay * 0.1, 10);
 }
 void bsocr_keepwarm_start(void) {
     if (g_bsocr_keepwarm_timer) return;
-    /* 1s 轮询检查到期（间隔/开关改 config 即时生效，不重建定时器） */
-    __block NSDate *next = [NSDate dateWithTimeIntervalSinceNow:
-        MAX(30, bsocr_config_double(@"ocr_keepwarm_interval", 120))];
-    g_bsocr_keepwarm_timer = [NSTimer
-        scheduledTimerWithTimeInterval:5 repeats:YES
-        block:^(NSTimer *timer) {
-            (void)timer;
-            if ([next timeIntervalSinceNow] > 0) return;
-            BOOL adaptive = g_bsocr_adaptive_until &&
-                [g_bsocr_adaptive_until timeIntervalSinceNow] > 0;
-            double interval = adaptive ? 30
-                : MAX(30, bsocr_config_double(
-                      @"ocr_keepwarm_interval", 120));
-            next = [NSDate dateWithTimeIntervalSinceNow:interval];
-            bsocr_keepwarm_tick();
-        }];
-    bsocr_log(@"ocr keepwarm started");
+    bsocr_keepwarm_schedule(3); /* 首热异步，启动不等 Vision */
+    bsocr_log(@"ocr keepwarm started (first warm in 3s, async)");
+}
+void bsocr_keepwarm_reschedule(void) {
+    g_bsocr_keepwarm_failures = 0;
+    bsocr_keepwarm_schedule(2);
 }
 void bsocr_engine_state(char *buf, size_t cap) {
     NSString *s;
@@ -494,6 +531,7 @@ int bsocr_recognize(const uint8_t *imageBytes, size_t imageLen,
                 dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
                 ^{ bsocr_warm_up(); });
     }
+    bs_mem_relief("ocr-done"); /* 多倍率缩放图/模型临时页还系统 */
     return rc;
 }
 

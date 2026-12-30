@@ -193,6 +193,12 @@ bool bs_overlay_show(BSOverlayCallback cb, void *ctx);
 bool bs_overlay_is_open(void);
 bool bs_overlay_has_selection(void); /* Esc 日志区分选区前/后 */
 void bs_overlay_close(void); /* 不回调 */
+/* 内存回收（2026-12-30 内存优化）：动作收尾后异步
+   malloc_zone_pressure_relief，把已释放的大块 malloc 页还给系统，
+   防 footprint/RSS 在动作后长期停在峰值。reason 只进日志。 */
+void bs_mem_relief(const char *reason);
+/* 释放冻结帧（跟拍开始/取消时调用；选区产物裁切后内部自动释放）。 */
+void bs_frozen_release(const char *reason);
 
 /* 抓图结果回调:PNG 字节(回调内有效,需留存请拷贝);error 非 NULL 时 bytes 为空。
    在主队列回调。首次调用会触发系统「屏幕录制」TCC 授权弹窗(用户最后一步)。 */

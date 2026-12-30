@@ -27,11 +27,15 @@ else gets English. Force it with `BLOODSNAP_LANG=zh|en`.
 
 ## Features
 
-- **Region capture** — dimmed overlay, drag to select, 8 handles, arrow-key
-  nudge, hover to pick a whole window, magnetic edge snapping (Option
-  disables). Toolbar: Cancel / Scroll / OCR / Annotate / Pin / Save / Copy.
-  Enter = default action, double-click inside the selection = copy,
-  right-click or Esc = cancel.
+- **Region capture** — the screen freezes the instant you trigger it:
+  the dimmed overlay shows that frozen frame and the result is cropped
+  from it, so content that moves afterwards cannot ruin the shot.
+  Drag to select, 8 handles, arrow-key nudge, hover to pick a whole
+  window, magnetic edge snapping (Option disables). Toolbar: Cancel /
+  Scroll / OCR / Annotate / Pin / Save / Copy. Enter = default action,
+  double-click inside the selection = copy, right-click or Esc = cancel.
+  Scroll capture freezes during region selection too, then goes live
+  once follow mode starts.
 - **Fullscreen capture** to clipboard.
 - **Scroll capture (manual follow)** — select a region, click *Scroll*,
   scroll yourself; BloodSnap records frames and stitches them with
@@ -56,6 +60,11 @@ else gets English. Force it with `BLOODSNAP_LANG=zh|en`.
   after capture, annotation defaults, OCR engine status, optional
   `bloodsnap://` URL actions (off by default).
 - **Esc exits** whatever capture operation is on top, in every state.
+- **Light at idle** — measured on Apple Silicon (0.3.5, phys_footprint):
+  ~12 MB at launch, ~42 MB idle with the OCR engine warm, ~56 MB with
+  the region overlay open; idle CPU ~0%. Windows are destroyed on
+  close instead of kept resident, and the overlay is layer-composited
+  (no full-screen backing store).
 
 ## Default hotkeys
 
@@ -211,9 +220,12 @@ dmg、装完约 280MB（竞品口径）；我们旧的单功能 OCRSnap 876K 只
 
 ## 功能
 
-- **框选截图**：压暗浮层拖拽选区、八手柄、方向键微移、悬停选整窗、
-  自动贴边（Option 禁用）；工具条 取消/滚动截屏/OCR/标注/贴图/保存/
-  复制，回车=默认动作，选区内双击=复制，右键/Esc 取消。
+- **框选截图**：触发瞬间先冻结全屏画面，压暗浮层底图就是冻结帧，
+  产物从冻结帧裁切，触发后画面再变也不影响截图。拖拽选区、八手柄、
+  方向键微移、悬停选整窗、自动贴边（Option 禁用）；工具条
+  取消/滚动截屏/OCR/标注/贴图/保存/复制，回车=默认动作，
+  选区内双击=复制，右键/Esc 取消。滚动截屏选区阶段同样冻结，
+  开始跟拍后恢复实时。
 - **全屏截图**到剪贴板。
 - **滚动截屏（手动跟拍）**：先选区域、点「滚动截屏」、自己滚动，
   工具记录帧并容差对齐拼图（快滚、回滚、重新对齐都处理）；
@@ -229,6 +241,10 @@ dmg、装完约 280MB（竞品口径）；我们旧的单功能 OCRSnap 876K 只
 - **设置**：开机自启、保存目录、PNG/JPG、截图后默认动作、标注默认、
   OCR 引擎状态、可选 `bloodsnap://` URL 触发（默认关）。
 - **Esc 退出**当前最上层截图操作，全状态有效。
+- **空闲轻量**：Apple Silicon 实测（0.3.5，phys_footprint）启动约
+  12 MB、OCR 引擎保温后空闲约 42 MB、框选浮层打开约 56 MB，
+  空闲 CPU 约 0%。窗口关闭即销毁不常驻，浮层走图层合成、
+  无全屏 backing store。
 
 ## 默认热键
 

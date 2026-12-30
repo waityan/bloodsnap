@@ -1,6 +1,6 @@
 Package {
     name: "bloodsnap"
-    version: "0.3.4"
+    version: "0.3.5"
     entry: "bloodsnap.main"
     toolchain: "0.0.26"
     ffi: Ffi {
@@ -26,7 +26,7 @@ Package {
             libs: ["z"]
             frameworks: ["AppKit", "Carbon", "ScreenCaptureKit", "Vision",
                          "CoreGraphics", "CoreText", "ImageIO", "Foundation",
-                         "ApplicationServices", "ServiceManagement"]
+                         "ApplicationServices", "ServiceManagement", "QuartzCore"]
         }
     }
 }

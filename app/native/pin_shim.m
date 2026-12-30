@@ -29,6 +29,7 @@
 #include "pin_logic.h"
 #include "pin_shim.h"
 #include "bs_esc.h"
+#include "bs_capture.h" /* bs_mem_relief */
 
 @class BSPinWindow;
 
@@ -302,7 +303,10 @@ bool bs_pin_close(int id) {
     BSPinWindow *w = gWindows[@(id)];
     if (!bs_pin_registry_close(&gRegistry, id)) return false;
     [w orderOut:nil];
+    w.contentView = nil; /* 释放贴图图像/backing（内存优化） */
+    [w close];
     [gWindows removeObjectForKey:@(id)];
+    bs_mem_relief("pin-closed");
     [gOrder removeObject:@(id)];
     if (gClosedCb) gClosedCb(id, gClosedCtx);
     bs_esc_state_changed(); /* 无状态则停 Esc 轮询 */

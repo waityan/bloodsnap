@@ -28,8 +28,12 @@ static NSString *bs_log_path(void) {
     return [dir stringByAppendingPathComponent:@"BloodSnap.log"];
 }
 static void bs_log_ns(NSString *msg) {
-    NSDateFormatter *f = [[NSDateFormatter alloc] init];
-    f.dateFormat = @"yyyy-MM-dd HH:mm:ss";
+    /* formatter 常驻复用：长截图逐帧日志不再每行 alloc（CPU/内存 churn） */
+    static NSDateFormatter *f = nil;
+    if (!f) {
+        f = [[NSDateFormatter alloc] init];
+        f.dateFormat = @"yyyy-MM-dd HH:mm:ss";
+    }
     NSString *line = [NSString stringWithFormat:@"%@ %@\n",
                       [f stringFromDate:[NSDate date]], msg];
     NSString *path = bs_log_path();
@@ -84,13 +88,14 @@ int bs_app_wait_event(int32_t *a, double *x, double *y, double *w, double *h,
             *display_id = ev.display_id; *scale = ev.scale;
             return ev.code;
         }
+        /* 空闲降频（CPU 优化）：阻塞等事件 1s，热键/URL/定时器
+           照常即时唤醒；有 Esc 状态时 30ms 轮询定时器在等待内
+           触发。不再超时后额外 runMode 空转。 */
         NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny
-                                        untilDate:[NSDate dateWithTimeIntervalSinceNow:0.25]
+                                        untilDate:[NSDate dateWithTimeIntervalSinceNow:1.0]
                                            inMode:NSDefaultRunLoopMode
                                           dequeue:YES];
         if (e) [NSApp sendEvent:e];
-        else [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode
-                                    beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
     }
 }
 
@@ -164,6 +169,7 @@ static volatile int g_cancel_flag = 0;
 /* 跟拍工具条动作队列（按钮点击置位，Blood 主循环 bs_app_follow_poll 取走） */
 static volatile int g_follow_action = 0;
 void bs_app_long_begin(void) {
+    bs_frozen_release("long-begin"); /* 选区冻结结束，跟拍恢复实时 */
     g_cancel_flag = 0; g_long_running = 1;
     bs_esc_state_changed(); /* 跟拍/长截图状态：Esc 轮询最高优先级 */
 }
@@ -298,6 +304,7 @@ void bs_app_long_end(void) {
     g_long_running = 0;
     bs_app_long_restore(); /* 兜底：主程序漏调 restore 也不留隐藏窗 */
     bs_esc_state_changed();
+    bs_mem_relief("long-end"); /* 拼接画布/帧环大块页还系统 */
 }
 bool bs_app_cancel_requested(void) {
     if (!g_cancel_flag) return false;
@@ -345,6 +352,18 @@ static BOOL g_permission_missing[3] = {NO, NO, NO};
 static NSDate *g_permission_last_request[3] = {nil, nil, nil};
 static NSTimer *g_permission_timer = nil;
 
+/* 权限窗关即销毁（内存优化），重开 bs_permission_build_window 重建 */
+static void bs_permission_destroy_window(void) {
+    if (!g_permission_window) return;
+    NSWindow *window = g_permission_window;
+    g_permission_window = nil;
+    g_permission_title = nil;
+    g_permission_body = nil;
+    [window orderOut:nil];
+    window.contentView = nil;
+    [window close];
+    bs_mem_relief("permission-closed");
+}
 static NSString *bs_permission_name(int kind) {
     return kind == BS_PERM_AX ? @"accessibility" : @"screen_recording";
 }
@@ -364,7 +383,7 @@ static BOOL bs_permission_granted(int kind) {
     bs_log_ns([NSString stringWithFormat:
         @"permission prompt action=open_settings kind=%@ url=%@",
         bs_permission_name(g_permission_kind), url]);
-    [g_permission_window orderOut:nil]; /* 不盖住系统设置 */
+    bs_permission_destroy_window(); /* 不盖住系统设置 */
     bs_esc_state_changed();
     [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]];
 }
@@ -373,7 +392,7 @@ static BOOL bs_permission_granted(int kind) {
     bs_log_ns([NSString stringWithFormat:
         @"permission prompt action=later kind=%@",
         bs_permission_name(g_permission_kind)]);
-    [g_permission_window orderOut:nil];
+    bs_permission_destroy_window();
     bs_esc_state_changed();
 }
 - (void)permissionRestart:(id)sender {
@@ -408,9 +427,9 @@ static BOOL bs_permission_granted(int kind) {
             bs_log_ns([NSString stringWithFormat:
                 @"permission result kind=%@ granted=1 restart_required=0",
                 bs_permission_name(kind)]);
-            if (g_permission_window.isVisible &&
+            if (g_permission_window && g_permission_window.isVisible &&
                 g_permission_kind == kind)
-                [g_permission_window orderOut:nil];
+                bs_permission_destroy_window();
             NSString *msg = kind == BS_PERM_AX
                 ? BS_L(@"辅助功能权限已生效，无需重启",
                        @"Accessibility permission is active; no restart needed")
@@ -656,8 +675,10 @@ static void bs_show_status_menu(void) {
     int tag = (int)sender.tag;
     bs_log_ns([NSString stringWithFormat:@"panel button clicked tag=%d", tag]);
     /* 面板先让开（框选/OCR/滚动截屏要选区、全屏不能拍到面板），
-       延迟 150ms 等窗口从合成器消失再走与热键相同的动作入口。 */
-    [sender.window orderOut:nil];
+       延迟 150ms 等窗口从合成器消失再走与热键相同的动作入口。
+       隐藏即销毁（内存优化），重开重建。 */
+    (void)sender;
+    bs_hide_panel_if_shown();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC),
                    dispatch_get_main_queue(), ^{
         bs_dispatch_action(tag, "panel", 5);
@@ -1229,7 +1250,7 @@ static void bs_build_panel(void) {
     name.font = [NSFont boldSystemFontOfSize:17];
     name.frame = NSMakeRect(pad + 46, headerY + 20, 150, 22);
     [content addSubview:name];
-    NSTextField *ver = [NSTextField labelWithString:@"0.3.4"];
+    NSTextField *ver = [NSTextField labelWithString:@"0.3.5"];
     ver.font = [NSFont systemFontOfSize:12];
     ver.textColor = [NSColor secondaryLabelColor];
     ver.frame = NSMakeRect(pad + 46, headerY + 2, 150, 16);
@@ -1281,6 +1302,24 @@ static void bs_build_panel(void) {
     g_panel.contentView = content;
     bs_panel_refresh_titles();
 }
+/* 面板关即销毁（内存优化）：旧版面板常驻，关后图层/backing 仍占
+   footprint（实测面板开 +18MB 关后不回落）；重开 bs_build_panel。 */
+static void bs_destroy_panel(void) {
+    if (g_panel_auth_timer) {
+        [g_panel_auth_timer invalidate];
+        g_panel_auth_timer = nil;
+    }
+    if (!g_panel) return;
+    NSWindow *panel = g_panel;
+    g_panel = nil;
+    g_panel_buttons = nil;
+    g_panel_auth = nil;
+    g_panel_last_tcc = -1;
+    [panel orderOut:nil];
+    panel.contentView = nil;
+    [panel close];
+    bs_mem_relief("panel-closed");
+}
 static void bs_show_panel(void) {
     if (!g_panel) bs_build_panel();
     bs_panel_refresh_titles();
@@ -1298,10 +1337,10 @@ static void bs_show_panel(void) {
         g_panel.frame.size.width, g_panel.frame.size.height,
         (tcc & 1) != 0, (tcc & 2) != 0,
         CGPreflightScreenCaptureAccess(), AXIsProcessTrusted()]);
-    /* 授权状态 1s 轮询：面板可见期间刷新，隐藏后自停。 */
+    /* 授权状态 2s 轮询（CPU 优化）：仅面板可见期间，关面板即停表。 */
     if (!g_panel_auth_timer) {
         g_panel_auth_timer = [NSTimer
-            scheduledTimerWithTimeInterval:1.0 repeats:YES
+            scheduledTimerWithTimeInterval:2.0 repeats:YES
             block:^(NSTimer *timer) {
                 if (!g_panel || !g_panel.isVisible) {
                     [timer invalidate];
@@ -1310,14 +1349,15 @@ static void bs_show_panel(void) {
                 }
                 bs_panel_refresh_auth();
             }];
+        g_panel_auth_timer.tolerance = 0.5;
     }
     bs_esc_state_changed();
 }
 void bs_app_show_panel(void) { bs_show_panel(); }
 static void bs_hide_panel_if_shown(void) {
     if (g_panel && g_panel.isVisible) {
-        [g_panel orderOut:nil];
-        bs_log_ns(@"url cancel: panel hidden");
+        bs_destroy_panel();
+        bs_log_ns(@"panel hidden (destroyed)");
         bs_esc_state_changed();
     }
 }
@@ -1330,7 +1370,7 @@ int bs_app_init(void) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         bs_log_ns([NSString stringWithFormat:
-            @"BloodSnap 0.3.4 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
+            @"BloodSnap 0.3.5 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
         bs_log_ns([NSString stringWithFormat:@"launch args=%@ pid=%d",
             [[NSProcessInfo processInfo].arguments
                 componentsJoinedByString:@" "],
@@ -1447,6 +1487,7 @@ uint64_t bs_app_take_png(uint8_t *buf, uint64_t cap) {
     memcpy(buf, g_png_stash.bytes, g_png_stash.length);
     uint64_t n = g_png_stash.length;
     g_png_stash = nil;
+    bs_mem_relief("png-taken");
     return n;
 }
 void bs_app_show_settings(void) {
@@ -1764,8 +1805,21 @@ void bs_app_follow_hide(void) {
         [NSEvent removeMonitor:g_follow_dbl_monitor];
         g_follow_dbl_monitor = nil;
     }
-    [g_follow_border orderOut:nil];
-    [g_follow_bar orderOut:nil];
+    /* 跟拍窗关即销毁（内存优化），下次跟拍重建 */
+    for (NSPanel *win in @[g_follow_border ?: (id)[NSNull null],
+                           g_follow_bar ?: (id)[NSNull null]]) {
+        if ((id)win == [NSNull null]) continue;
+        [win orderOut:nil];
+        bs_transient_unmark(win);
+        win.contentView = nil;
+        [win close];
+    }
+    g_follow_border = nil;
+    g_follow_bar = nil;
+    g_follow_height_label = nil;
+    g_follow_hint_label = nil;
+    g_follow_auto_btn = nil;
+    g_follow_row = nil;
     g_follow_active = NO;
     g_avoid_active = NO;
     g_follow_action = 0;
@@ -1887,6 +1941,8 @@ void bs_app_toast(const uint8_t *utf8, size_t len) {
     if (g_toast) {
         [g_toast orderOut:nil];
         bs_transient_unmark(g_toast);
+        g_toast.contentView = nil;
+        [g_toast close];
         g_toast = nil;
     }
     NSTextField *label = [NSTextField labelWithString:text];
@@ -1935,7 +1991,10 @@ void bs_app_toast(const uint8_t *utf8, size_t len) {
         if (g_toast == panel) {
             [panel orderOut:nil];
             bs_transient_unmark(panel);
+            panel.contentView = nil;
+            [panel close];
             g_toast = nil;
+            bs_mem_relief("toast-closed");
         }
     });
 }
@@ -2778,9 +2837,14 @@ static BSAnnotateController *g_annotate = nil;
         }
     } else bs_log_ns(@"annotate exit=cancel");
     [_window orderOut:nil];
+    _window.contentView = nil;
+    [_window close];
+    _window = nil;
+    _currentImage = nil;
     bs_enqueue(6, exitMode, (BSRect){0,0,0,0}, 0, 1);
     if (g_annotate == self) g_annotate = nil;
     bs_esc_state_changed();
+    bs_mem_relief("annotate-closed");
 }
 - (void)windowWillClose:(NSNotification *)note {
     (void)note;
@@ -2936,7 +3000,7 @@ static BOOL bs_esc_exit_internal(const char *source) {
         bs_log_ns([NSString stringWithFormat:
             @"esc_exit state=permission source=%s kind=%@",
             source, bs_permission_name(g_permission_kind)]);
-        [g_permission_window orderOut:nil];
+        bs_permission_destroy_window();
     } else if (bs_settings_is_visible()) {
         int rc = bs_settings_esc();
         bs_log_ns([NSString stringWithFormat:
@@ -2946,7 +3010,7 @@ static BOOL bs_esc_exit_internal(const char *source) {
     } else if (g_panel && g_panel.isVisible) {
         bs_log_ns([NSString stringWithFormat:
             @"esc_exit state=panel source=%s", source]);
-        [g_panel orderOut:nil];
+        bs_destroy_panel();
     } else if (bs_pin_count() > 0) {
         int id = bs_pin_close_topmost();
         bs_log_ns([NSString stringWithFormat:

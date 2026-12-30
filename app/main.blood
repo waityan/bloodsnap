@@ -415,6 +415,9 @@ fn long_capture(display_id: u32, x: f64, y: f64, w: f64, h: f64,
     let vel_ema: i64 = 0
     let prev_obs: i64 = 0
     let sig_ring: Vec<Vec<u64>> = []
+    // 帧缓冲复用（内存优化）：手动轮询每 33ms 不再新 alloc 整帧，
+    // 减 malloc 碎片化（跟拍后 Large dirty 长期不回落的根因之一）
+    let poll_buf = Vec.filled<u8>(frame_w * frame_h * 4, 0)
     let segments: Vec<Vec<u8>> = []
     let seg_heights: Vec<u64> = []
     let seg_total: u64 = 0
@@ -696,10 +699,9 @@ fn long_capture(display_id: u32, x: f64, y: f64, w: f64, h: f64,
             continue
         }
         let poll_t0 = App.now_ms()
-        let buf = Vec.filled<u8>(frame_w * frame_h * 4, 0)
         let cw: u32 = 0
         let ch: u32 = 0
-        let rc = Shim.capture(ctx, mut buf, mut cw, mut ch)
+        let rc = Shim.capture(ctx, mut poll_buf, mut cw, mut ch)
         if rc != 0 {
             capture_fail_streak += 1
             log_line("long manual capture failed rc=${rc} streak=${capture_fail_streak}")
@@ -713,10 +715,10 @@ fn long_capture(display_id: u32, x: f64, y: f64, w: f64, h: f64,
         }
         capture_fail_streak = 0
         let similar_last = have_last
-            && frames_similar(buf, last_poll, frame_w, frame_h, ignore_right)
+            && frames_similar(poll_buf, last_poll, frame_w, frame_h, ignore_right)
         let note = "mode=manual stable=${similar_last} appended=${appended}"
         if !similar_last || pending_retry {
-            let sig = row_signatures(buf, frame_w, frame_h, ignore_right)
+            let sig = row_signatures(poll_buf, frame_w, frame_h, ignore_right)
             let predicted = prev_obs + vel_ema
             let est = estimate_shift(anchor_sig, sig, frame_h, predicted)
             // 断档链式恢复：直达锚帧无重叠时，经环形缓冲里最近
@@ -770,7 +772,7 @@ fn long_capture(display_id: u32, x: f64, y: f64, w: f64, h: f64,
             }
             note = "mode=manual stable=${similar_last} est=${est.shift} score=${est.score} appended=${appended}"
             if est.score < 550 {
-                if frames_similar(buf, anchor_buf, frame_w, frame_h, ignore_right) {
+                if frames_similar(poll_buf, anchor_buf, frame_w, frame_h, ignore_right) {
                     // 与锚帧基本相同（hover/动画小变化），不入拼不警告
                     pending_retry = false
                     warn_streak = 0
@@ -796,9 +798,9 @@ fn long_capture(display_id: u32, x: f64, y: f64, w: f64, h: f64,
                         seg_heights.push(seg.height)
                         seg_total += seg.height + 8
                         stitcher = stitch.make_stitcher(frame_w, frame_h, ignore_right)
-                        let rseg = stitcher.push(buf, -1)
+                        let rseg = stitcher.push(poll_buf, -1)
                         appended = seg_total + frame_h
-                        anchor_buf = clone_bytes(buf)
+                        anchor_buf = clone_bytes(poll_buf)
                         anchor_sig = sig
                         prev_est = 0
                         prev_obs = 0
@@ -812,12 +814,12 @@ fn long_capture(display_id: u32, x: f64, y: f64, w: f64, h: f64,
                     }
                 }
             } else if est.shift >= 8 {
-                let r = stitcher.push(buf, est.shift)
+                let r = stitcher.push(poll_buf, est.shift)
                 note = "mode=manual est=${est.shift} score=${est.score} ok=${r.ok} shift=${r.shift} matched=${r.matched}/${r.overlap} ended=${r.ended}"
                 log_line("long manual push est=${est.shift} score=${est.score} ok=${r.ok} shift=${r.shift} matched=${r.matched}/${r.overlap} appended=${appended}")
                 if r.ok {
                     appended += r.shift
-                    anchor_buf = clone_bytes(buf)
+                    anchor_buf = clone_bytes(poll_buf)
                     anchor_sig = sig
                     prev_est = 0
                     prev_obs = 0
@@ -861,11 +863,11 @@ fn long_capture(display_id: u32, x: f64, y: f64, w: f64, h: f64,
                     follow_hint(t("在选区内滚动，点完成复制（回车同）一步到位，或保存/贴图/标注，Esc=取消", "Scroll in the region, then Done: Copy (Enter) — or Save/Pin/Annotate. Esc cancels"), false)
                 }
             }
-            last_poll = clone_bytes(buf)
+            last_poll = clone_bytes(poll_buf)
             have_last = true
         }
         if dump_on {
-            App.dump_frame(buf, frame_w.to_i32(), frame_h.to_i32(), seq,
+            App.dump_frame(poll_buf, frame_w.to_i32(), frame_h.to_i32(), seq,
                            std.bytes.of_str(note))
         }
         seq += 1
@@ -979,13 +981,13 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
     provide { App, Shim, capture.Capture, pin.Pin, annotate.Ann, bsocr.Native } {
         let args = std.os.args()
         if args.len() > 0 && args[0] == "--version" {
-            std.sys.Stdio.write_out("BloodSnap 0.3.4 (Blood 0.0.26)\n")?
+            std.sys.Stdio.write_out("BloodSnap 0.3.5 (Blood 0.0.26)\n")?
             return 0
         }
         let registered = App.init()
         log_line("main start registered=${registered}/5")
-        let warm = bsocr.warm_up()
-        log_line("ocr warm_up status=${warm.status} elapsed_ms=${warm.elapsed_ms}")
+        // 首热改异步（keepwarm 启动后 3s 后台跑）：启动不等 Vision
+        // 加载，launch footprint/CPU 更低；保温心跳语义不变。
         if args.len() > 0 && args[0] == "--selftest" {
             let dir = if args.len() > 1 { args[1] } else { "/tmp/bloodsnap-evidence" }
             let mask = App.selftest_evidence(std.bytes.of_str(dir))
@@ -1053,7 +1055,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                     let closed = pin.Pin.close_all()
                     toast(t("已关闭 ${closed} 张贴图", "Closed ${closed} pinned images"))
                 } else if a == 8 {
-                    toast(t("BloodSnap 0.3.4 小截图工具：框选/贴图/OCR/标注/滚动截屏，快捷键可在设置里改", "BloodSnap 0.3.4 screenshot tool: region/pin/OCR/annotate/scroll capture; hotkeys in Settings"))
+                    toast(t("BloodSnap 0.3.5 小截图工具：框选/贴图/OCR/标注/滚动截屏，快捷键可在设置里改", "BloodSnap 0.3.5 screenshot tool: region/pin/OCR/annotate/scroll capture; hotkeys in Settings"))
                 }
             } else if code == 2 {
                 // 框选浮层结果 a=BS_OVERLAY_*
