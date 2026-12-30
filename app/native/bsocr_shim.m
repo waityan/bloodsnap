@@ -14,6 +14,12 @@
 #import <ImageIO/ImageIO.h>
 #include <stdint.h>
 #include <string.h>
+#include "bs_i18n.h"
+
+extern void bs_app_toast(const uint8_t *utf8, size_t len);
+extern void bs_app_log(const uint8_t *utf8, size_t len);
+extern void bs_app_set_ocr_busy(bool busy);
+static void bsocr_log(NSString *msg){const char *c=msg.UTF8String;bs_app_log((const uint8_t*)c,strlen(c));}
 
 static CGImageRef bsocr_resized(CGImageRef image, double factor) {
     size_t w = (size_t)llround((double)CGImageGetWidth(image) * factor);
@@ -31,6 +37,69 @@ static CGImageRef bsocr_resized(CGImageRef image, double factor) {
     return out;
 }
 
+
+/* 识别语言可配（同步 OCRSnap ocrLanguages 习惯）：config.json
+   ocr_languages 字符串 "zh-Hans,ja-JP,en-US" 或数组；含 zh-Hans
+   时提到首位并去重（中文优先防脏值降级）。默认 zh-Hans,en-US。
+   改语言配置会触发 Vision 新编译，保温与真实请求同走此函数。 */
+static NSArray<NSString *> *bsocr_languages(void) {
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:
+        @"Library/Application Support/BloodSnap/config.json"];
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    id v = nil;
+    if (data) {
+        NSDictionary *d = [NSJSONSerialization JSONObjectWithData:data
+            options:0 error:nil];
+        if ([d isKindOfClass:[NSDictionary class]]) v = d[@"ocr_languages"];
+    }
+    NSMutableArray<NSString *> *langs = [NSMutableArray array];
+    if ([v isKindOfClass:[NSString class]]) {
+        for (NSString *part in [(NSString *)v componentsSeparatedByString:@","]) {
+            NSString *t = [part stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceCharacterSet]];
+            if (t.length && ![langs containsObject:t]) [langs addObject:t];
+        }
+    } else if ([v isKindOfClass:[NSArray class]]) {
+        for (id part in (NSArray *)v)
+            if ([part isKindOfClass:[NSString class]] &&
+                [(NSString *)part length] &&
+                ![langs containsObject:part]) [langs addObject:part];
+    }
+    if (langs.count == 0) return @[@"zh-Hans", @"en-US"];
+    if ([langs containsObject:@"zh-Hans"]) {
+        [langs removeObject:@"zh-Hans"];
+        [langs insertObject:@"zh-Hans" atIndex:0];
+    }
+    return langs;
+}
+static BOOL bsocr_config_bool(NSString *key, BOOL dflt) {
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:
+        @"Library/Application Support/BloodSnap/config.json"];
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data) return dflt;
+    NSDictionary *d = [NSJSONSerialization JSONObjectWithData:data
+        options:0 error:nil];
+    id v = [d isKindOfClass:[NSDictionary class]] ? d[key] : nil;
+    return [v isKindOfClass:[NSNumber class]] ? [v boolValue] : dflt;
+}
+static double bsocr_config_double(NSString *key, double dflt) {
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:
+        @"Library/Application Support/BloodSnap/config.json"];
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data) return dflt;
+    NSDictionary *d = [NSJSONSerialization JSONObjectWithData:data
+        options:0 error:nil];
+    id v = [d isKindOfClass:[NSDictionary class]] ? d[key] : nil;
+    return [v isKindOfClass:[NSNumber class]] ? [v doubleValue] : dflt;
+}
+
+/* 引擎状态（同步 OCRSnap 菜单：热/上次预热/上次识别耗时字数） */
+static NSDate *g_bsocr_last_warm = nil;
+static double g_bsocr_last_warm_ms = 0;
+static double g_bsocr_last_ms = 0;
+static long g_bsocr_last_chars = 0;
+static BOOL g_bsocr_warming = NO;
+
 // One scale. Returns text (possibly empty) or nil on vision error.
 static NSString *bsocr_recognize_single(CGImageRef image, double *avgConf) {
     VNRecognizeTextRequest *request = getenv("BSOCR_COMPLETION")
@@ -38,7 +107,7 @@ static NSString *bsocr_recognize_single(CGImageRef image, double *avgConf) {
               ^(VNRequest *req, NSError *err) {}]
         : [[VNRecognizeTextRequest alloc] init];
     request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-    request.recognitionLanguages = @[@"zh-Hans", @"en-US"];
+    request.recognitionLanguages = bsocr_languages();
     request.usesLanguageCorrection = YES;
     request.automaticallyDetectsLanguage = NO;
     request.revision = 2;
@@ -101,7 +170,24 @@ static int bsocr_write_out(NSString *text, uint8_t *out, size_t outCap, size_t *
     return 0;
 }
 
-int bsocr_recognize(const uint8_t *imageBytes, size_t imageLen,
+
+/* 诊断落盘（同步 OCRSnap Diagnostics）：最近一次识别输入图 +
+   原始/归一化文本，设置里可打开核对。 */
+static void bsocr_record_diag(NSData *png, NSString *raw, NSString *norm) {
+    if (getenv("BSOCR_NO_DIAG")) return;
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:
+        @"Library/Logs/BloodSnap-ocr-last"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    [png writeToFile:[dir stringByAppendingPathComponent:@"last.png"]
+          atomically:YES];
+    NSString *txt = [NSString stringWithFormat:
+        @"== raw ==\n%@\n\n== normalized ==\n%@\n", raw ?: @"", norm ?: @""];
+    [txt writeToFile:[dir stringByAppendingPathComponent:@"last.txt"]
+          atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+static int bsocr_recognize_inner(const uint8_t *imageBytes, size_t imageLen,
                     uint8_t *out, size_t outCap, size_t *outLen,
                     int64_t *confMilli, int64_t *observations) {
     @autoreleasepool {
@@ -180,7 +266,9 @@ int bsocr_recognize(const uint8_t *imageBytes, size_t imageLen,
             if (observations)
                 *observations = merged.length
                     ? (int64_t)[merged componentsSeparatedByString:@"\n"].count : 0;
-            return bsocr_write_out(bsocr_normalize(merged), out, outCap, outLen);
+            NSString *norm = bsocr_normalize(merged);
+            bsocr_record_diag(data, merged, norm);
+            return bsocr_write_out(norm, out, outCap, outLen);
         }
         CGImageRelease(image);
 
@@ -230,7 +318,9 @@ int bsocr_recognize(const uint8_t *imageBytes, size_t imageLen,
         if (observations)
             *observations = merged.length
                 ? (int64_t)[merged componentsSeparatedByString:@"\n"].count : 0;
-        return bsocr_write_out(bsocr_normalize(merged), out, outCap, outLen);
+        NSString *norm = bsocr_normalize(merged);
+        bsocr_record_diag(data, merged, norm);
+        return bsocr_write_out(norm, out, outCap, outLen);
     }
 }
 
@@ -268,12 +358,143 @@ static CGImageRef bsocr_make_warmup_image(void) {
 // Single-scale warm-up, same config as real requests (compiles/loads the network).
 int bsocr_warm_up(void) {
     @autoreleasepool {
+        NSDate *t0 = [NSDate date];
+        g_bsocr_warming = YES;
         CGImageRef image = bsocr_make_warmup_image();
-        if (!image) return 1;
+        if (!image) { g_bsocr_warming = NO; return 1; }
         NSString *text = bsocr_recognize_single(image, NULL);
         CGImageRelease(image);
+        g_bsocr_warming = NO;
+        g_bsocr_last_warm = [NSDate date];
+        g_bsocr_last_warm_ms = -[t0 timeIntervalSinceNow] * 1000;
         return text ? 0 : 2;
     }
+}
+
+/* 保温心跳（同步 OCRSnap 治「用着用着卡 30-60s」）：常驻每 120s
+   空跑同配置 OCR 保编译产物常驻；单次 >5s（冷编译）后心跳加密
+   30s 持续 10 分钟。config: ocr_keepwarm(默认开)/
+   ocr_keepwarm_interval(秒，默认120，下限30)。 */
+static NSTimer *g_bsocr_keepwarm_timer = nil;
+static NSDate *g_bsocr_adaptive_until = nil;
+static void bsocr_keepwarm_tick(void) {
+    if (!bsocr_config_bool(@"ocr_keepwarm", YES)) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSDate *t0 = [NSDate date];
+        int rc = bsocr_warm_up();
+        double ms = -[t0 timeIntervalSinceNow] * 1000;
+        BOOL adaptive = g_bsocr_adaptive_until &&
+            [g_bsocr_adaptive_until timeIntervalSinceNow] > 0;
+        if (ms > 5000 && !adaptive) {
+            g_bsocr_adaptive_until =
+                [NSDate dateWithTimeIntervalSinceNow:600];
+            adaptive = YES;
+            bsocr_log(@"ocr keepwarm cold compile detected, "
+                      @"adaptive 30s for 10min");
+        }
+        bsocr_log([NSString stringWithFormat:
+            @"ocr keepwarm rc=%d elapsed_ms=%.0f adaptive=%d",
+            rc, ms, adaptive]);
+    });
+}
+void bsocr_keepwarm_start(void) {
+    if (g_bsocr_keepwarm_timer) return;
+    /* 1s 轮询检查到期（间隔/开关改 config 即时生效，不重建定时器） */
+    __block NSDate *next = [NSDate dateWithTimeIntervalSinceNow:
+        MAX(30, bsocr_config_double(@"ocr_keepwarm_interval", 120))];
+    g_bsocr_keepwarm_timer = [NSTimer
+        scheduledTimerWithTimeInterval:5 repeats:YES
+        block:^(NSTimer *timer) {
+            (void)timer;
+            if ([next timeIntervalSinceNow] > 0) return;
+            BOOL adaptive = g_bsocr_adaptive_until &&
+                [g_bsocr_adaptive_until timeIntervalSinceNow] > 0;
+            double interval = adaptive ? 30
+                : MAX(30, bsocr_config_double(
+                      @"ocr_keepwarm_interval", 120));
+            next = [NSDate dateWithTimeIntervalSinceNow:interval];
+            bsocr_keepwarm_tick();
+        }];
+    bsocr_log(@"ocr keepwarm started");
+}
+void bsocr_engine_state(char *buf, size_t cap) {
+    NSString *s;
+    if (g_bsocr_warming) {
+        s = BS_L(@"引擎：预热中…", @"Engine: warming up…");
+    } else if (g_bsocr_last_warm) {
+        long ago = (long)-[g_bsocr_last_warm timeIntervalSinceNow];
+        NSString *agoText = ago < 60
+            ? [NSString stringWithFormat:BS_L(@"%ld 秒前", @"%lds ago"), ago]
+            : [NSString stringWithFormat:BS_L(@"%ld 分钟前", @"%ldm ago"),
+               ago / 60];
+        s = [NSString stringWithFormat:
+            BS_L(@"引擎：热 · %@预热（%.2fs）",
+                 @"Engine: warm · warmed %@ (%.2fs)"),
+            agoText, g_bsocr_last_warm_ms / 1000];
+    } else {
+        s = BS_L(@"引擎：未预热", @"Engine: not warmed");
+    }
+    if (g_bsocr_last_ms > 0)
+        s = [s stringByAppendingFormat:
+            BS_L(@" · 上次识别 %.2fs · %ld 字",
+                 @" · last %.2fs · %ld chars"),
+            g_bsocr_last_ms / 1000, g_bsocr_last_chars];
+    snprintf(buf, cap, "%s", s.UTF8String);
+}
+
+/* 识别入口包装：后台跑 + 主线程等，>4s 慢提示（同步 OCRSnap：
+   只在真慢时提示，4s 阈值量出）、识别中菜单栏图标变沙漏、
+   冷编译 >5s 后补偿预热两次、记上次耗时/字数。 */
+int bsocr_recognize(const uint8_t *imageBytes, size_t imageLen,
+                    uint8_t *out, size_t outCap, size_t *outLen,
+                    int64_t *confMilli, int64_t *observations) {
+    NSDate *t0 = [NSDate date];
+    __block int rc = 2;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        rc = bsocr_recognize_inner(imageBytes, imageLen, out, outCap,
+                                   outLen, confMilli, observations);
+        dispatch_semaphore_signal(sem);
+    });
+    bs_app_set_ocr_busy(true);
+    BOOL hinted = NO;
+    while (dispatch_semaphore_wait(sem,
+               dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC)) != 0) {
+        if (!hinted && -[t0 timeIntervalSinceNow] > 4) {
+            hinted = YES;
+            NSString *msg = BS_L(
+                @"系统回收了引擎编译缓存，正在重建，约需 20–40 秒…",
+                @"Engine cache was purged by the system; rebuilding, ~20-40s…");
+            bs_app_toast((const uint8_t *)msg.UTF8String,
+                         strlen(msg.UTF8String));
+            bsocr_log(@"ocr slow hint shown (>4s)");
+        }
+        /* 主线程泵事件让 toast/面板不冻结 */
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+            beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    }
+    bs_app_set_ocr_busy(false);
+    double ms = -[t0 timeIntervalSinceNow] * 1000;
+    g_bsocr_last_ms = ms;
+    if (rc == 0 && outLen) {
+        NSString *text = [[NSString alloc] initWithBytes:out
+            length:*outLen encoding:NSUTF8StringEncoding];
+        g_bsocr_last_chars = (long)text.length;
+    }
+    if (ms > 5000) {
+        bsocr_log([NSString stringWithFormat:
+            @"ocr cold compile %.0fms, compensation warmups scheduled", ms]);
+        if (!g_bsocr_adaptive_until ||
+            [g_bsocr_adaptive_until timeIntervalSinceNow] <= 0)
+            g_bsocr_adaptive_until =
+                [NSDate dateWithTimeIntervalSinceNow:600];
+        for (int i = 0; i < 2; i++)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(1 + i * 5) * NSEC_PER_SEC),
+                dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                ^{ bsocr_warm_up(); });
+    }
+    return rc;
 }
 
 int bsocr_normalize_text(const uint8_t *in, size_t inLen,

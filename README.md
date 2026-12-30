@@ -11,7 +11,7 @@ else gets English. Force it with `BLOODSNAP_LANG=zh|en`.
 
 - **Region capture** — dimmed overlay, drag to select, 8 handles, arrow-key
   nudge, hover to pick a whole window. Toolbar: Cancel / Scroll / OCR /
-  Annotate / Pin / Save / Copy (Enter = default action, Esc = cancel).
+  Annotate / Pin / Save / Copy (Enter = default action, double-click selection = copy, Esc/right-click = cancel).
 - **Fullscreen capture** to clipboard.
 - **Scroll capture (manual follow)** — select a region, click *Scroll*,
   scroll yourself; BloodSnap records frames and stitches them with
@@ -19,6 +19,8 @@ else gets English. Force it with `BLOODSNAP_LANG=zh|en`.
   *Done & Copy* / Enter finishes in one step; Save / Pin / Annotate are
   right on the follow toolbar. Optional auto-scroll button.
 - **OCR** — on-device Apple Vision, Chinese + English, result to clipboard.
+  Engine keep-warm heartbeat (120s, adaptive after cold compiles) prevents
+  sudden 30s+ stalls; languages configurable via ocr_languages in config.json.
 - **Pin** — clipboard image as an always-on-top floating window; drag,
   wheel-zoom, Option+wheel opacity, double-click to copy back.
 - **Annotate** — rectangle / ellipse (stroke or fill), arrow, pen, mosaic,
@@ -93,13 +95,15 @@ ScreenCaptureKit / Vision 走薄 ObjC shim。整个 `.app` 约 **0.65 MB**，
 ## 功能
 
 - **框选截图**：压暗浮层拖拽选区、八手柄、方向键微移、悬停选整窗；
-  工具条 取消/滚动截屏/OCR/标注/贴图/保存/复制，回车=默认动作，Esc 取消。
+  工具条 取消/滚动截屏/OCR/标注/贴图/保存/复制，回车=默认动作，双击选区=复制，Esc/右键取消。
 - **全屏截图**到剪贴板。
 - **滚动截屏（手动跟拍）**：先选区域、点「滚动截屏」、自己滚动，
   工具记录帧并容差对齐拼图（快滚、回滚、重新对齐都处理）；
   「完成复制」或回车一步到位，保存/贴图/标注就在跟拍工具条上；
   自动滚动为可选按钮。
-- **OCR 取字**：本机 Apple Vision，中英识别，结果进剪贴板。
+- **OCR 取字**：本机 Apple Vision，中英识别，结果进剪贴板。引擎保温心跳
+  （120s，冷编译后自适应加密）防突然卡几十秒；语言可在 config.json 的
+  ocr_languages 配置。
 - **贴图**：剪贴板图片置顶浮窗，拖动、滚轮缩放、Option+滚轮透明度、
   双击复制回剪贴板。
 - **标注**：矩形/椭圆（描边或填充）、箭头、画笔、马赛克、

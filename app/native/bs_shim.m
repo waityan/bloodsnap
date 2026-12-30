@@ -196,6 +196,10 @@ static BOOL bs_config_set(NSString *key, id value) {
     if (!dict[@"version"]) dict[@"version"] = @1;
     return bs_config_write_dict(ns_path, dict);
 }
+static BOOL bs_config_bool_default(NSString *key, BOOL dflt) {
+    id v = bs_config_dict()[key];
+    return [v isKindOfClass:[NSNumber class]] ? [v boolValue] : dflt;
+}
 static NSString *bs_config_save_dir(void) {
     id v = bs_config_dict()[@"save_dir"];
     if ([v isKindOfClass:[NSString class]] && [v length] > 0)
@@ -912,6 +916,19 @@ static const char *bs_snap_kind_name(int kind) {
 
 - (void)mouseDown:(NSEvent *)event {
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    /* 选中后双击选区内 = 完成复制（恒复制，不走默认动作设置；
+       用户原话「双击就可以完成复制」）。只认选区内部（MOVE 区），
+       八手柄双击仍是微调拖拽；选区外双击仍是新建选区；
+       工具条按钮是子视图，点击不进这里。第一击已按移动拖拽
+       处理但未移动不改选区，第二击在此收口，不误伤拖动。 */
+    if (event.clickCount >= 2 && self.hasSelection) {
+        int hit = bs_hit_handle(self.selection, [self toDisplayPoint:p], 8);
+        if (hit == BS_HANDLE_MOVE) {
+            bs_shim_log(@"overlay double_click finish action=copy");
+            [self finishWithAction:BS_OVERLAY_COPY];
+            return;
+        }
+    }
     _dragStartView = p;
     _dragMoved = NO;
     [self clearSnapLines];
@@ -1079,6 +1096,13 @@ static const char *bs_snap_kind_name(int kind) {
     }
     [self layoutToolbar];
     [self setNeedsDisplay:YES];
+}
+
+- (void)rightMouseDown:(NSEvent *)event {
+    (void)event;
+    /* 右键取消（同步 OCRSnap 习惯） */
+    bs_shim_log(@"overlay right_click cancel");
+    [self finishWithAction:BS_OVERLAY_CANCEL];
 }
 
 - (void)mouseUp:(NSEvent *)event {
@@ -1319,6 +1343,8 @@ static void bs_settings_log(NSString *msg) {
 @property (nonatomic, strong) NSTextField *autostartStatus;
 @property (nonatomic, strong) NSTextField *saveDirField;
 @property (nonatomic, strong) NSTextField *languageValue;
+@property (nonatomic, strong) NSButton *keepwarmToggle;
+@property (nonatomic, strong) NSTextField *ocrStateValue;
 @property (nonatomic, strong) NSMutableArray<BSHotkeyRecorderButton *> *recorders;
 @property (nonatomic, strong) NSMutableArray<NSTextField *> *statuses;
 @property (nonatomic, strong) NSMutableArray<NSButton *> *formatButtons;
@@ -1531,6 +1557,50 @@ static void bs_settings_log(NSString *msg) {
         (long)sender.tag, ok]);
     [self refreshAnnotate];
 }
+/* OCR 引擎（同步 OCRSnap）：保温开关/立即预热/状态/诊断图 */
+- (void)toggleKeepwarm:(NSButton *)sender {
+    BOOL on = sender.state == NSControlStateValueOn;
+    BOOL ok = bs_config_set(@"ocr_keepwarm", @(on));
+    bs_settings_log([NSString stringWithFormat:
+        @"ocr_keepwarm set %d ok=%d via settings", on, ok]);
+    [self refreshOCR];
+}
+- (void)warmNow:(id)sender {
+    (void)sender;
+    extern int bsocr_warm_up(void);
+    bs_settings_log(@"ocr warm now via settings");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        int rc = bsocr_warm_up();
+        bs_settings_log([NSString stringWithFormat:
+            @"ocr warm now done rc=%d", rc]);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self refreshOCR];
+        });
+    });
+}
+- (void)openOCRDiag:(id)sender {
+    (void)sender;
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:
+        @"Library/Logs/BloodSnap-ocr-last"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    [[NSWorkspace sharedWorkspace]
+        openURL:[NSURL fileURLWithPath:dir]];
+    bs_settings_log(@"open ocr diagnostics via settings");
+}
+- (void)refreshOCR {
+    if (self.keepwarmToggle)
+        self.keepwarmToggle.state =
+            bs_config_bool_default(@"ocr_keepwarm", YES)
+                ? NSControlStateValueOn : NSControlStateValueOff;
+    if (self.ocrStateValue) {
+        extern void bsocr_engine_state(char *buf, size_t cap);
+        char buf[512];
+        bsocr_engine_state(buf, sizeof(buf));
+        self.ocrStateValue.stringValue =
+            [NSString stringWithUTF8String:buf];
+    }
+}
 - (void)openLog:(id)sender {
     (void)sender;
     NSString *path = [NSHomeDirectory()
@@ -1582,6 +1652,7 @@ static void bs_settings_log(NSString *msg) {
     [self refreshAutostart];
     [self refreshGeneral];
     [self refreshAnnotate];
+    [self refreshOCR];
     if (self.languageValue)
         self.languageValue.stringValue = bs_lang_is_zh()
             ? BS_L(@"中文（跟随系统）", @"Chinese (follows system)")
@@ -1645,10 +1716,10 @@ static void bs_settings_scroll_top(BSHotkeySettingsController *c,
     scroll.frame = NSMakeRect(0, 0, contentRect.size.width,
                               contentRect.size.height);
     NSView *doc = scroll.documentView;
-    if (doc) doc.frame = NSMakeRect(0, 0, 560, 1140);
+    if (doc) doc.frame = NSMakeRect(0, 0, 560, 1330);
     [scroll layoutSubtreeIfNeeded];
     CGFloat clipH = scroll.contentView.bounds.size.height;
-    CGFloat topY = MAX(0, 1140 - clipH);
+    CGFloat topY = MAX(0, 1330 - clipH);
     [scroll.contentView scrollToPoint:NSMakePoint(0, topY)];
     [scroll reflectScrolledClipView:scroll.contentView];
     int tcc = bs_app_permission_status();
@@ -1693,7 +1764,7 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
         bs_settings_scroll_top(c, "reopen");
         return;
     }
-    CGFloat width = 560, docH = 1140;
+    CGFloat width = 560, docH = 1330;
     NSWindow *window = [[NSWindow alloc]
         initWithContentRect:NSMakeRect(0, 0, width, 760)
                   styleMask:NSWindowStyleMaskTitled |
@@ -1832,8 +1903,8 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
             @selector(pickDefaultAction:), c, content)];
     y -= 26;
     NSTextField *defNote = [NSTextField labelWithString:
-        BS_L(@"框选后按回车执行默认动作；工具条各按钮不变。",
-             @"Pressing Enter after selecting runs the default action; toolbar buttons are unchanged.")];
+        BS_L(@"框选后按回车执行默认动作，双击选区恒复制；工具条各按钮不变。",
+             @"Enter runs the default action; double-clicking the selection always copies. Toolbar buttons are unchanged.")];
     defNote.frame = NSMakeRect(198, y - 12, width - 218, 30);
     defNote.font = [NSFont systemFontOfSize:12];
     defNote.textColor = [NSColor secondaryLabelColor];
@@ -1885,7 +1956,46 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
         BS_L(@"填充", @"Fill"), 290, y, 84, 1,
         @selector(pickAnnotateFill:), c, content)];
 
-    /* 4 高级 */
+    /* 4 OCR 引擎（同步 OCRSnap 保温/状态/诊断） */
+    y -= 52;
+    bs_settings_section(BS_L(@"OCR 引擎", @"OCR Engine"), y, width, content);
+    y -= 36;
+    NSButton *keepwarm = [NSButton
+        checkboxWithTitle:BS_L(@"保持预热（防识别突然卡几十秒）",
+                               @"Keep engine warm (avoids sudden 30s+ stalls)")
+                   target:c action:@selector(toggleKeepwarm:)];
+    keepwarm.frame = NSMakeRect(20, y, width - 40, 22);
+    [content addSubview:keepwarm];
+    c.keepwarmToggle = keepwarm;
+    y -= 32;
+    c.ocrStateValue = bs_settings_label(@"", 20, y, width - 40, content);
+    c.ocrStateValue.textColor = [NSColor secondaryLabelColor];
+    y -= 40;
+    BSOpaqueButton *warmNow = [BSOpaqueButton
+        buttonWithFrame:NSMakeRect(20, y, 150, 28)
+                  title:BS_L(@"立即预热引擎", @"Warm Up Now")
+                 target:c action:@selector(warmNow:)];
+    warmNow.font = [NSFont systemFontOfSize:13];
+    [content addSubview:warmNow];
+    BSOpaqueButton *diag = [BSOpaqueButton
+        buttonWithFrame:NSMakeRect(182, y, 220, 28)
+                  title:BS_L(@"查看最近一次识别的图", @"Last OCR Image && Text")
+                 target:c action:@selector(openOCRDiag:)];
+    diag.font = [NSFont systemFontOfSize:13];
+    [content addSubview:diag];
+    y -= 26;
+    NSTextField *ocrNote = [NSTextField labelWithString:
+        BS_L(@"识别语言可在 config.json 的 ocr_languages 配置（如 zh-Hans,ja-JP,en-US），中文自动优先。",
+             @"Recognition languages: ocr_languages in config.json (e.g. zh-Hans,ja-JP,en-US); Chinese is promoted first.")];
+    ocrNote.frame = NSMakeRect(20, y - 14, width - 40, 32);
+    ocrNote.font = [NSFont systemFontOfSize:12];
+    ocrNote.textColor = [NSColor secondaryLabelColor];
+    ocrNote.maximumNumberOfLines = 2;
+    ocrNote.lineBreakMode = NSLineBreakByWordWrapping;
+    [content addSubview:ocrNote];
+    y -= 22;
+
+    /* 5 高级 */
     y -= 52;
     bs_settings_section(BS_L(@"高级", @"Advanced"), y, width, content);
     y -= 36;
@@ -1919,7 +2029,7 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
     y -= 52;
     bs_settings_label(BS_L(@"关于", @"About"), 20, y + 4, 170, content);
     NSTextField *about = bs_settings_label(
-        BS_L(@"BloodSnap 0.3.1 小截图工具", @"BloodSnap 0.3.1 screenshot tool"),
+        BS_L(@"BloodSnap 0.3.2 小截图工具", @"BloodSnap 0.3.2 screenshot tool"),
         198, y + 4, width - 218, content);
     about.font = [NSFont systemFontOfSize:13];
     y -= 36;

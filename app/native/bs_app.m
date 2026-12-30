@@ -96,6 +96,7 @@ int bs_app_wait_event(int32_t *a, double *x, double *y, double *w, double *h,
 static BSHotkeyTable g_table;
 static int32_t g_hotkey_status[BS_ACTION_COUNT];
 static NSStatusItem *g_status_item = nil;
+static NSImage *g_status_icon = nil;
 static NSData *g_png_stash = nil;
 
 /* 五动作统一入口：热键(code=1)/菜单/操作面板按钮(code=5)/URL 全走此函数，
@@ -670,11 +671,12 @@ static NSMenu *g_status_menu = nil;
         @"panel permission clicked kind=%@ granted=%d",
         bs_permission_name(kind), granted]);
     if (granted) return;
-    /* 缺项直达对应系统设置隐私页（复用权限提示窗的直达 URL） */
-    NSString *url = kind == BS_PERM_AX
-        ? @"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-        : @"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
-    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]];
+    /* 走主动请求全流程（同步排查结论）：只跳设置页不够——旧 adhoc
+       时代 TCC 条目的 csreq 与现固定签名 designated requirement
+       不匹配时，用户在设置里拨旧条目开关 app 仍不认。必须先
+       AXIsProcessTrustedWithOptions(prompt) 让系统按现身份登记/
+       刷新条目，再由提示窗直达设置页拨开关。 */
+    bs_permission_ensure(kind, @"panel");
 }
 - (void)openPanelNotification:(NSNotification *)note {
     (void)note;
@@ -744,6 +746,19 @@ static void bs_handle_url(NSURL *u) {
     NSString *head = segs.count ? segs[0] : @"";
     if ([head isEqualToString:@"panel"]) {
         bs_request_panel(@"url-scheme");
+        return;
+    }
+    if ([head isEqualToString:@"permission"] && segs.count >= 2) {
+        /* bloodsnap://permission/accessibility|screen — 主动请求
+           权限（prompt 按现签名身份登记 TCC 条目 + 提示窗直达
+           设置页）。与 panel/settings 同级不受 URL 动作安全门
+           限制：只弹系统授权框，不抓屏。 */
+        int kind = [segs[1] isEqualToString:@"accessibility"]
+            ? BS_PERM_AX : BS_PERM_SCREEN;
+        bs_log_ns([NSString stringWithFormat:
+            @"permission requested via url kind=%@",
+            bs_permission_name(kind)]);
+        bs_permission_ensure(kind, @"url");
         return;
     }
     if ([head isEqualToString:@"settings"]) {
@@ -978,7 +993,7 @@ static void bs_build_menu(void) {
     if (!icon)
         icon = [NSImage imageWithSystemSymbolName:@"camera.viewfinder"
                          accessibilityDescription:@"BloodSnap"];
-    if (icon) { icon.template = YES; g_status_item.button.image = icon; }
+    if (icon) { icon.template = YES; g_status_icon = icon; g_status_item.button.image = icon; }
     else g_status_item.button.title = @"BS";
     g_status_item.button.toolTip =
         BS_L(@"BloodSnap 小截图工具", @"BloodSnap screenshot tool");
@@ -1162,7 +1177,7 @@ static void bs_build_panel(void) {
     name.font = [NSFont boldSystemFontOfSize:17];
     name.frame = NSMakeRect(pad + 46, headerY + 20, 150, 22);
     [content addSubview:name];
-    NSTextField *ver = [NSTextField labelWithString:@"0.3.1"];
+    NSTextField *ver = [NSTextField labelWithString:@"0.3.2"];
     ver.font = [NSFont systemFontOfSize:12];
     ver.textColor = [NSColor secondaryLabelColor];
     ver.frame = NSMakeRect(pad + 46, headerY + 2, 150, 16);
@@ -1261,7 +1276,7 @@ int bs_app_init(void) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         bs_log_ns([NSString stringWithFormat:
-            @"BloodSnap 0.3.1 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
+            @"BloodSnap 0.3.2 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
         bs_log_ns([NSString stringWithFormat:@"launch args=%@ pid=%d",
             [[NSProcessInfo processInfo].arguments
                 componentsJoinedByString:@" "],
@@ -1341,6 +1356,10 @@ int bs_app_init(void) {
             bs_log_ns(@"permission startup check suppressed reason=selftest");
         } else {
             bs_permission_ensure(1, @"startup");
+            /* OCR 保温心跳（同步 OCRSnap）：防 Vision 编译缓存被系统
+               回收后识别卡 30-60s。 */
+            extern void bsocr_keepwarm_start(void);
+            bsocr_keepwarm_start();
         }
         return ok;
     }
@@ -1474,6 +1493,7 @@ static NSMutableArray<NSButton *> *g_follow_row = nil;
 static NSRect g_follow_rect_ak = {{0, 0}, {0, 0}}; /* AppKit 坐标选区 */
 static BOOL g_avoid_active = NO; /* toast 避让 rect 是否生效 */
 static BOOL g_follow_active = NO;
+static id g_follow_dbl_monitor = nil; /* 跟拍双击完成监听 */
 
 static BSOpaqueButton *bs_follow_button(NSString *title, CGFloat x,
                                         CGFloat w, int tag, BOOL primary,
@@ -1531,8 +1551,8 @@ static NSView *bs_build_follow_bar(BOOL live) {
         BS_L(@"完成复制", @"Done: Copy"), x, zh ? 126 : 112, 1, YES, bar)];
     /* 提示行（引导灰字 / 警告红字） */
     NSTextField *hint = [NSTextField labelWithString:BS_L(
-        @"在选区内滚动，点完成复制（回车同）一步到位，或保存/贴图/标注，Esc=取消",
-        @"Scroll in the region, then Done: Copy (Enter) — or Save/Pin/Annotate. Esc cancels")];
+        @"在选区内滚动，双击选区/回车/点完成复制一步到位，或保存/贴图/标注，Esc=取消",
+        @"Scroll in the region; double-click it, Enter, or Done: Copy — or Save/Pin/Annotate. Esc cancels")];
     hint.font = [NSFont systemFontOfSize:12];
     hint.textColor = [NSColor secondaryLabelColor];
     hint.alignment = NSTextAlignmentCenter;
@@ -1634,6 +1654,25 @@ void bs_app_follow_show(double x, double y, double w, double h) {
     bs_transient_mark(g_follow_bar, @"follow-toolbar");
     [g_follow_border orderFrontRegardless];
     [g_follow_bar orderFrontRegardless];
+    /* 跟拍态双击选区内 = 完成复制。边框窗不吃鼠标、点击直达目标
+       app，只能全局监听左键双击（鼠标事件全局监听不需辅助功能
+       授权；双击同时作用于目标 app 不可避免，与同类工具一致）。
+       工具条区域双击不算（钳位重叠选区时防误触按钮区）。 */
+    if (!g_follow_dbl_monitor) {
+        g_follow_dbl_monitor = [NSEvent
+            addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown
+            handler:^(NSEvent *e) {
+                if (!g_follow_active || e.clickCount < 2) return;
+                NSPoint loc = [NSEvent mouseLocation];
+                if (!NSPointInRect(loc, g_follow_rect_ak)) return;
+                if (g_follow_bar && g_follow_bar.isVisible &&
+                    NSPointInRect(loc, g_follow_bar.frame)) return;
+                bs_log_ns([NSString stringWithFormat:
+                    @"follow double_click finish action=copy "
+                    @"loc=%.0f,%.0f", loc.x, loc.y]);
+                g_follow_action = 1; /* 完成复制 */
+            }];
+    }
     bs_log_ns([NSString stringWithFormat:
         @"follow ui shown rect_ak=%.0f,%.0f %.0fx%.0f bar=%.0f,%.0f "
         @"placement=%s frontmost=%@",
@@ -1651,6 +1690,10 @@ void bs_app_avoid_rect(double x, double y, double w, double h) {
 
 void bs_app_follow_hide(void) {
     g_follow_auto_running = NO;
+    if (g_follow_dbl_monitor) {
+        [NSEvent removeMonitor:g_follow_dbl_monitor];
+        g_follow_dbl_monitor = nil;
+    }
     [g_follow_border orderOut:nil];
     [g_follow_bar orderOut:nil];
     g_follow_active = NO;
@@ -1824,6 +1867,36 @@ void bs_app_toast(const uint8_t *utf8, size_t len) {
             g_toast = nil;
         }
     });
+}
+
+
+/* 识别中菜单栏图标变沙漏（同步 OCRSnap hourglass 状态），完恢复。 */
+void bs_app_set_ocr_busy(bool busy) {
+    if (!g_status_item || !g_status_item.button) return;
+    if (busy) {
+        NSImage *img = [NSImage imageWithSystemSymbolName:@"hourglass"
+            accessibilityDescription:@"OCR"];
+        if (img) { img.template = YES; g_status_item.button.image = img; }
+    } else if (g_status_icon) {
+        g_status_item.button.image = g_status_icon;
+    }
+}
+/* OCR 结果 toast（同步 OCRSnap 格式）：已复制 · 耗时 · 字数｜预览
+   （预览压平换行截 22 字），不把全文糊在 toast 上。 */
+void bs_app_ocr_toast(const uint8_t *utf8, size_t len, int64_t ms) {
+    NSString *text = [[NSString alloc] initWithBytes:utf8 length:len
+        encoding:NSUTF8StringEncoding];
+    if (!text) return;
+    NSString *flat = [text stringByReplacingOccurrencesOfString:@"\n"
+                                                     withString:@" "];
+    NSString *preview = flat.length > 22
+        ? [[flat substringToIndex:22] stringByAppendingString:@"…"]
+        : flat;
+    NSString *msg = [NSString stringWithFormat:
+        BS_L(@"已复制 · %.2fs · %lu 字｜%@",
+             @"Copied · %.2fs · %lu chars | %@"),
+        ms / 1000.0, (unsigned long)text.length, preview];
+    bs_app_toast((const uint8_t *)msg.UTF8String, strlen(msg.UTF8String));
 }
 
 /* ================= RGBA -> PNG ================= */
