@@ -29,6 +29,9 @@ int bs_pin_create_from_clipboard(double x, double y, double scale);
 bool bs_pin_copy_to_clipboard(int id);
 
 bool bs_pin_close(int id);          /* false if id already dead */
+/* Esc 出口：关最上层一张贴图（key 的优先，其次窗口序最前，
+   再其次最近创建），返回被关 id，无贴图返回 0。 */
+int bs_pin_close_topmost(void);
 int  bs_pin_close_all(void);        /* returns how many were closed */
 int  bs_pin_count(void);
 bool bs_pin_set_alpha(int id, double alpha);  /* clamped 0.20..1.00 */

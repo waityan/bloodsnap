@@ -8,6 +8,7 @@
 #import <Carbon/Carbon.h>
 #import <ApplicationServices/ApplicationServices.h>
 #include "bs_app.h"
+#include "bs_esc.h"
 #include "bs_capture.h"
 #include "bs_i18n.h"
 #include "pin_shim.h"
@@ -76,6 +77,7 @@ static bool bs_dequeue(BSEvent *out) {
 int bs_app_wait_event(int32_t *a, double *x, double *y, double *w, double *h,
                       uint32_t *display_id, double *scale) {
     for (;;) {
+        bs_esc_poll(); /* Esc 边沿：退最上层状态（可能入队取消事件） */
         BSEvent ev;
         if (bs_dequeue(&ev)) {
             *a = ev.a; *x = ev.x; *y = ev.y; *w = ev.w; *h = ev.h;
@@ -91,6 +93,27 @@ int bs_app_wait_event(int32_t *a, double *x, double *y, double *w, double *h,
                                     beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
     }
 }
+
+/* Esc 快路径窗（面板/权限窗/标注窗）：key 时不等 30ms 轮询，
+   汇中央出口 bs_esc_exit_topmost；非 key 时全局轮询同一出口。 */
+@interface BSAppEscWindow : NSWindow
+@end
+@implementation BSAppEscWindow
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (event.type == NSEventTypeKeyDown && event.keyCode == 53 &&
+        !(event.modifierFlags & (NSEventModifierFlagCommand |
+            NSEventModifierFlagOption | NSEventModifierFlagControl |
+            NSEventModifierFlagShift))) {
+        bs_esc_exit_topmost("key");
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
+- (void)cancelOperation:(id)sender {
+    (void)sender;
+    bs_esc_exit_topmost("key");
+}
+@end
 
 /* ================= 全局状态 ================= */
 static BSHotkeyTable g_table;
@@ -140,7 +163,10 @@ static volatile int g_long_running = 0;
 static volatile int g_cancel_flag = 0;
 /* 跟拍工具条动作队列（按钮点击置位，Blood 主循环 bs_app_follow_poll 取走） */
 static volatile int g_follow_action = 0;
-void bs_app_long_begin(void) { g_cancel_flag = 0; g_long_running = 1; }
+void bs_app_long_begin(void) {
+    g_cancel_flag = 0; g_long_running = 1;
+    bs_esc_state_changed(); /* 跟拍/长截图状态：Esc 轮询最高优先级 */
+}
 static NSMutableArray<NSWindow *> *g_long_hidden = nil;
 int bs_app_long_prepare(double x, double y, double w, double h,
                         int exempt_url_rect) {
@@ -271,6 +297,7 @@ int bs_app_long_restore(void) {
 void bs_app_long_end(void) {
     g_long_running = 0;
     bs_app_long_restore(); /* 兜底：主程序漏调 restore 也不留隐藏窗 */
+    bs_esc_state_changed();
 }
 bool bs_app_cancel_requested(void) {
     if (!g_cancel_flag) return false;
@@ -287,6 +314,7 @@ void bs_app_pump_events(void) {
     }
     [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode
                            beforeDate:[NSDate distantPast]];
+    bs_esc_poll(); /* 长截图循环每轮泵事件顺带 Esc 边沿检测 */
 }
 static void bs_on_hotkey(int action, void *ctx) {
     (void)ctx;
@@ -337,6 +365,7 @@ static BOOL bs_permission_granted(int kind) {
         @"permission prompt action=open_settings kind=%@ url=%@",
         bs_permission_name(g_permission_kind), url]);
     [g_permission_window orderOut:nil]; /* 不盖住系统设置 */
+    bs_esc_state_changed();
     [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]];
 }
 - (void)permissionLater:(id)sender {
@@ -345,6 +374,7 @@ static BOOL bs_permission_granted(int kind) {
         @"permission prompt action=later kind=%@",
         bs_permission_name(g_permission_kind)]);
     [g_permission_window orderOut:nil];
+    bs_esc_state_changed();
 }
 - (void)permissionRestart:(id)sender {
     (void)sender;
@@ -405,7 +435,7 @@ static void bs_permission_build_window(void) {
     if (!g_permission_target)
         g_permission_target = [[BSPermissionTarget alloc] init];
     CGFloat W = 500, H = 262;
-    g_permission_window = [[NSWindow alloc]
+    g_permission_window = [[BSAppEscWindow alloc]
         initWithContentRect:NSMakeRect(0, 0, W, H)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
         backing:NSBackingStoreBuffered defer:NO];
@@ -456,6 +486,7 @@ static void bs_permission_show_prompt(int kind, NSString *context) {
         [NSApp activateIgnoringOtherApps:YES];
         [g_permission_window orderFrontRegardless];
         [g_permission_window makeKeyAndOrderFront:nil];
+        bs_esc_state_changed();
         return;
     }
     g_permission_kind = kind;
@@ -499,6 +530,7 @@ static void bs_permission_show_prompt(int kind, NSString *context) {
         bs_permission_name(kind), context,
         (long)g_permission_window.windowNumber,
         g_permission_window.isVisible]);
+    bs_esc_state_changed();
 }
 
 static BOOL bs_permission_ensure(int kind, NSString *context) {
@@ -597,9 +629,12 @@ static void bs_request_panel(NSString *via);
 static BOOL bs_panel_is_visible(void);
 static void bs_hide_panel_if_shown(void);
 static NSMenu *g_status_menu = nil;
-@interface BSMenuTarget : NSObject
+static BOOL g_menu_open = NO; /* 菜单打开时 Esc 归菜单，中央出口不抢 */
+@interface BSMenuTarget : NSObject <NSMenuDelegate>
 @end
 @implementation BSMenuTarget
+- (void)menuWillOpen:(NSMenu *)menu { (void)menu; g_menu_open = YES; }
+- (void)menuDidClose:(NSMenu *)menu { (void)menu; g_menu_open = NO; }
 - (void)menuAction:(NSMenuItem *)sender {
     int tag = (int)sender.tag;
     if (tag == 9) { bs_show_panel(); return; }
@@ -706,7 +741,8 @@ static void bs_hide_panel_if_shown(void);
 /* ================= URL 动作触发 =================
    bloodsnap://panel                     操作面板（不受安全门限制）
    bloodsnap://settings                  设置窗（不受安全门限制）
-   bloodsnap://action/capture|fullscreen|pin|ocr|long|cancel
+   bloodsnap://action/capture|fullscreen|pin|ocr|long|cancel|esc
+       esc = 模拟一次 Esc 按下走中央出口（诊断/验收，同受安全门）
        安全门：config.json url_actions_enabled=true 才生效（每次重读）。
        capture/ocr/long 可带 ?rect=x,y,w,h：全局屏幕点坐标，原点为
        主显示器左上角、y 向下（CGDisplayBounds 全局坐标）；内部按矩形
@@ -780,8 +816,9 @@ static void bs_handle_url(NSURL *u) {
         @"ocr": @3, @"long": @4,
     };
     BOOL is_cancel = [name isEqualToString:@"cancel"];
+    BOOL is_esc = [name isEqualToString:@"esc"];
     NSNumber *action_num = action_map[name];
-    if (!is_cancel && !action_num) {
+    if (!is_cancel && !is_esc && !action_num) {
         bs_log_ns([NSString stringWithFormat:
             @"url action rejected unknown action=%@ url=%@",
             name, u.absoluteString]);
@@ -797,6 +834,11 @@ static void bs_handle_url(NSURL *u) {
     if (is_cancel) {
         bs_log_ns(@"dispatch action=cancel source=url");
         bs_url_cancel();
+        return;
+    }
+    if (is_esc) {
+        bs_log_ns(@"dispatch action=esc source=url-sim");
+        bs_esc_simulate_press();
         return;
     }
     int action = action_num.intValue;
@@ -1002,6 +1044,7 @@ static void bs_build_menu(void) {
        同源同一 dispatch）；故不挂 statusItem.menu，改 button action
        按事件类型分流（statusClicked:）。 */
     NSMenu *menu = [[NSMenu alloc] init];
+    menu.delegate = g_menu_target;
     g_action_items = [NSMutableArray array];
     for (int i = 0; i < BS_ACTION_COUNT; i++) {
         NSMenuItem *item = [[NSMenuItem alloc]
@@ -1156,7 +1199,7 @@ static void bs_build_panel(void) {
     CGFloat gridH = 3 * cellH + 2 * gap;
     CGFloat footerH = 34;
     CGFloat H = pad + headerH + 12 + gridH + 12 + footerH + 14;
-    g_panel = [[NSWindow alloc]
+    g_panel = [[BSAppEscWindow alloc]
         initWithContentRect:NSMakeRect(0, 0, W, H)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
         backing:NSBackingStoreBuffered defer:NO];
@@ -1177,7 +1220,7 @@ static void bs_build_panel(void) {
     name.font = [NSFont boldSystemFontOfSize:17];
     name.frame = NSMakeRect(pad + 46, headerY + 20, 150, 22);
     [content addSubview:name];
-    NSTextField *ver = [NSTextField labelWithString:@"0.3.2"];
+    NSTextField *ver = [NSTextField labelWithString:@"0.3.3"];
     ver.font = [NSFont systemFontOfSize:12];
     ver.textColor = [NSColor secondaryLabelColor];
     ver.frame = NSMakeRect(pad + 46, headerY + 2, 150, 16);
@@ -1259,12 +1302,14 @@ static void bs_show_panel(void) {
                 bs_panel_refresh_auth();
             }];
     }
+    bs_esc_state_changed();
 }
 void bs_app_show_panel(void) { bs_show_panel(); }
 static void bs_hide_panel_if_shown(void) {
     if (g_panel && g_panel.isVisible) {
         [g_panel orderOut:nil];
         bs_log_ns(@"url cancel: panel hidden");
+        bs_esc_state_changed();
     }
 }
 static BOOL bs_panel_is_visible(void) {
@@ -1276,7 +1321,7 @@ int bs_app_init(void) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         bs_log_ns([NSString stringWithFormat:
-            @"BloodSnap 0.3.2 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
+            @"BloodSnap 0.3.3 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
         bs_log_ns([NSString stringWithFormat:@"launch args=%@ pid=%d",
             [[NSProcessInfo processInfo].arguments
                 componentsJoinedByString:@" "],
@@ -1351,6 +1396,7 @@ int bs_app_init(void) {
         }
         bs_log_ns([NSString stringWithFormat:
             @"url_actions_enabled=%d", bs_url_actions_enabled()]);
+        bs_esc_state_changed();
         if ([[NSProcessInfo processInfo].arguments
                 containsObject:@"--selftest"]) {
             bs_log_ns(@"permission startup check suppressed reason=selftest");
@@ -1406,7 +1452,21 @@ bool bs_app_escape_down(void) {
     return CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState,
                                  (CGKeyCode)53); /* kVK_Escape */
 }
-void bs_app_sleep_ms(int32_t ms) { usleep((useconds_t)ms * 1000); }
+int64_t bs_app_now_ms(void);
+void bs_app_sleep_ms(int32_t ms) {
+    /* 分片睡眠并泵事件：长截图自动滚动 settle 550/700ms 期间
+       Esc 轮询/跟拍按钮/URL cancel 不断档（旧 usleep 整段睡死，
+       Esc 最迟 1.25s 才生效）。泵事件只入队/置标志，不重入
+       Blood 主循环，安全。 */
+    if (ms <= 0) return;
+    int64_t deadline = bs_app_now_ms() + ms;
+    for (;;) {
+        bs_app_pump_events(); /* 内含 bs_esc_poll */
+        int64_t remain = deadline - bs_app_now_ms();
+        if (remain <= 0) break;
+        usleep((useconds_t)(remain > 8 ? 8 : remain) * 1000);
+    }
+}
 int64_t bs_app_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1680,6 +1740,7 @@ void bs_app_follow_show(double x, double y, double w, double h) {
         rectAK.size.height, barX, barY, placement,
         NSWorkspace.sharedWorkspace.frontmostApplication.localizedName
             ?: @"?"]);
+    bs_esc_state_changed();
 }
 
 void bs_app_avoid_rect(double x, double y, double w, double h) {
@@ -1700,6 +1761,7 @@ void bs_app_follow_hide(void) {
     g_avoid_active = NO;
     g_follow_action = 0;
     bs_log_ns(@"follow ui hidden");
+    bs_esc_state_changed();
 }
 
 void bs_app_follow_update(int32_t height_px) {
@@ -2025,7 +2087,7 @@ static BSAnnotateController *g_annotate = nil;
     CGFloat cw = MAX(iw * fit, bs_lang_is_zh() ? 880 : 1060), ch = ih * fit; /* 工具条描边/填充+英文文案留位 */
     CGFloat toolbarH = 78;
     NSRect frame = NSMakeRect(0, 0, cw, ch + toolbarH);
-    _window = [[NSWindow alloc] initWithContentRect:frame
+    _window = [[BSAppEscWindow alloc] initWithContentRect:frame
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                   NSWindowStyleMaskResizable
         backing:NSBackingStoreBuffered defer:NO];
@@ -2504,8 +2566,8 @@ static BSAnnotateController *g_annotate = nil;
     CGFloat fh = fontPt * fit * _scale + 14;
     NSTextField *f = [[NSTextField alloc]
         initWithFrame:NSMakeRect(vp.x, vp.y - fh + 6, 300, fh)];
-    f.placeholderString = BS_L(@"输入文字，回车确认，Esc 还原",
-        @"Type text, Enter to confirm, Esc to revert");
+    f.placeholderString = BS_L(@"输入文字，回车确认，Esc 退出标注",
+        @"Type text, Enter to confirm, Esc exits annotate");
     f.target = self;
     f.action = @selector(commitText:);
     f.delegate = self;
@@ -2600,18 +2662,23 @@ static BSAnnotateController *g_annotate = nil;
 - (void)controlTextDidEndEditing:(NSNotification *)note {
     if (note.object == _textField) [self commitText:_textField];
 }
-/* Esc 还原（field editor 的 cancelOperation） */
+/* Esc 退出标注窗（用户令「退出当前操作」：文字编辑中一次 Esc
+   直接退出，finishWithExit 内先还原编辑不落字，不做两段式） */
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)tv
     doCommandBySelector:(SEL)sel {
     (void)tv;
     if (control == _textField && sel == @selector(cancelOperation:)) {
-        [self cancelTextEdit];
+        bs_esc_exit_topmost("key");
         return YES;
     }
     return NO;
 }
-/* 选中文字 Delete 删除 / Esc 取消选中 */
+/* Esc 退出标注窗（中央出口）；选中文字 Delete 删除 */
 - (BOOL)canvasKeyDown:(NSEvent *)e {
+    if (e.keyCode == 53) {
+        bs_esc_exit_topmost("key");
+        return YES;
+    }
     if (_selectedText < 0 || _textField) return NO;
     if (e.keyCode == 51 || e.keyCode == 117) {
         ann_doc_delete(_doc, _selectedText);
@@ -2619,11 +2686,6 @@ static BSAnnotateController *g_annotate = nil;
             @"annotate text deleted idx=%d", _selectedText]);
         _selectedText = -1;
         [self refreshImage];
-        return YES;
-    }
-    if (e.keyCode == 53) {
-        _selectedText = -1;
-        [_canvasView setNeedsDisplay:YES];
         return YES;
     }
     return NO;
@@ -2709,6 +2771,7 @@ static BSAnnotateController *g_annotate = nil;
     [_window orderOut:nil];
     bs_enqueue(6, exitMode, (BSRect){0,0,0,0}, 0, 1);
     if (g_annotate == self) g_annotate = nil;
+    bs_esc_state_changed();
 }
 - (void)windowWillClose:(NSNotification *)note {
     (void)note;
@@ -2772,13 +2835,181 @@ static BSAnnotateController *g_annotate = nil;
 @end
 
 bool bs_app_annotate(const uint8_t *png, size_t png_len, double scale) {
-    if (g_annotate) { [g_annotate show]; return false; }
+    if (g_annotate) {
+        [g_annotate show];
+        bs_esc_state_changed();
+        return false;
+    }
     NSData *data = [NSData dataWithBytes:png length:png_len];
     g_annotate = [[BSAnnotateController alloc] initWithPNG:data scale:scale];
     if (!g_annotate) return false;
     [g_annotate show];
     bs_log_ns(@"annotate window opened");
+    bs_esc_state_changed();
     return true;
+}
+
+
+/* ================= Esc 全状态退出（2026-12-30 用户令） =================
+   「按 esc 要退出当前的截图操作」：任一状态 Esc 立即退出该操作
+   并复位。非 key/目标 app 前台时本地 keyDown 到不了，靠全局
+   轮询 bs_app_escape_down（CGEventSourceKeyState，无需辅助功能
+   授权）边沿检测；本地按键快路径与轮询共用同一出口+闩锁，
+   一次按下只退最上层一个状态、按住不连发（keyDown 自动重复
+   与轮询双到都吞），松开再按才退下一层。
+   优先级：跟拍 > 框选浮层 > 标注 > 权限窗 > 设置 > 面板 > 贴图。
+   轮询 NSTimer 30ms 仅有状态时运行（common modes，拖拽 tracking
+   中也走），无状态停表；wait_event/pump_events/sleep 分片另有
+   bs_esc_poll 兜底，长截图循环不断档。跟拍 Esc 只置 cancel
+   标志交 Blood 循环收尾（手动=取消丢弃、自动中=停自动回跟拍、
+   URL 自动=停并保留已拼，语义与工具条提示一致），Blood 侧
+   已删自有 Esc 轮询防双重取消。 */
+static NSTimer *g_esc_timer = nil;
+static BOOL g_esc_prev_down = NO;
+static BOOL g_esc_handled = NO; /* 本次按下已处理，松开才清 */
+static BOOL g_esc_in_exit = NO;
+
+static BOOL bs_esc_any_state(void) {
+    return g_follow_active || g_long_running ||
+           bs_overlay_is_open() ||
+           (g_annotate && g_annotate.window.isVisible) ||
+           (g_permission_window && g_permission_window.isVisible) ||
+           bs_settings_is_visible() ||
+           (g_panel && g_panel.isVisible) ||
+           bs_pin_count() > 0;
+}
+static void bs_esc_refresh_timer(void) {
+    if (bs_esc_any_state()) {
+        if (!g_esc_timer) {
+            /* 状态打开时 Esc 若已按住，不立即退出：要求松开再按 */
+            g_esc_prev_down = bs_app_escape_down();
+            g_esc_handled = g_esc_prev_down;
+            g_esc_timer = [NSTimer
+                timerWithTimeInterval:0.03 repeats:YES
+                block:^(NSTimer *timer) { (void)timer; bs_esc_poll(); }];
+            g_esc_timer.tolerance = 0.005;
+            [[NSRunLoop mainRunLoop] addTimer:g_esc_timer
+                                      forMode:NSRunLoopCommonModes];
+        }
+    } else if (g_esc_timer) {
+        [g_esc_timer invalidate];
+        g_esc_timer = nil;
+    }
+}
+void bs_esc_state_changed(void) { bs_esc_refresh_timer(); }
+
+/* 真正退最上层一个状态，日志 esc_exit state=<...>。 */
+static BOOL bs_esc_exit_internal(const char *source) {
+    if (g_esc_in_exit) return YES;
+    g_esc_in_exit = YES;
+    BOOL did = YES;
+    if (g_follow_active || g_long_running) {
+        bs_log_ns([NSString stringWithFormat:
+            @"esc_exit state=follow source=%s detail=%s auto=%d "
+            @"follow_active=%d",
+            source,
+            g_follow_auto_running ? "auto_stop"
+                : (g_follow_active ? "manual_cancel" : "long_cancel"),
+            g_follow_auto_running, g_follow_active]);
+        g_cancel_flag = 1; /* Blood 循环读到收尾：follow_hide+复位 */
+    } else if (bs_overlay_is_open()) {
+        bs_log_ns([NSString stringWithFormat:
+            @"esc_exit state=overlay source=%s selection=%d",
+            source, bs_overlay_has_selection()]);
+        bs_overlay_close();
+        bs_enqueue(2, BS_OVERLAY_CANCEL, (BSRect){0,0,0,0}, 0, 1);
+    } else if (g_annotate && g_annotate.window.isVisible) {
+        bs_log_ns([NSString stringWithFormat:
+            @"esc_exit state=annotate source=%s detail=%s",
+            source, g_annotate.textField ? "text_editing" : "window"]);
+        [g_annotate finishWithExit:3]; /* 内含还原文字编辑+入队6 */
+    } else if (g_permission_window && g_permission_window.isVisible) {
+        bs_log_ns([NSString stringWithFormat:
+            @"esc_exit state=permission source=%s kind=%@",
+            source, bs_permission_name(g_permission_kind)]);
+        [g_permission_window orderOut:nil];
+    } else if (bs_settings_is_visible()) {
+        int rc = bs_settings_esc();
+        bs_log_ns([NSString stringWithFormat:
+            @"esc_exit state=settings source=%s detail=%s",
+            source, rc == 1 ? "recording_cancelled" : "closed"]);
+        did = rc != 0;
+    } else if (g_panel && g_panel.isVisible) {
+        bs_log_ns([NSString stringWithFormat:
+            @"esc_exit state=panel source=%s", source]);
+        [g_panel orderOut:nil];
+    } else if (bs_pin_count() > 0) {
+        int id = bs_pin_close_topmost();
+        bs_log_ns([NSString stringWithFormat:
+            @"esc_exit state=pin source=%s pin_id=%d remaining=%d",
+            source, id, bs_pin_count()]);
+        did = id != 0;
+    } else {
+        did = NO;
+    }
+    g_esc_in_exit = NO;
+    bs_esc_refresh_timer(); /* 还有下层状态则轮询继续，闩锁防连环 */
+    return did;
+}
+static BOOL bs_esc_modifiers_down(void) {
+    CGEventFlags f = CGEventSourceFlagsState(
+        kCGEventSourceStateCombinedSessionState);
+    return (f & (kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate |
+                 kCGEventFlagMaskControl | kCGEventFlagMaskShift)) != 0;
+}
+bool bs_esc_exit_topmost(const char *source) {
+    if (g_esc_handled) return true; /* 同一次按下双到/自动重复 */
+    g_esc_handled = YES;
+    g_esc_prev_down = YES;
+    if (g_menu_open || NSApp.modalWindow) {
+        /* Esc 归菜单/modal sheet 本身，不抢退下层状态 */
+        bs_log_ns(@"esc ignored reason=menu_or_modal");
+        return true;
+    }
+    if (bs_esc_modifiers_down()) {
+        bs_log_ns(@"esc ignored reason=modifiers");
+        return true;
+    }
+    BOOL did = bs_esc_exit_internal(source);
+    if (!did) { /* 无状态：不留闩锁，下一次 Esc 照常 */
+        g_esc_handled = NO;
+        g_esc_prev_down = bs_app_escape_down();
+    }
+    return did;
+}
+bool bs_esc_simulate_press(void) {
+    g_esc_handled = NO;
+    g_esc_prev_down = NO;
+    BOOL did = bs_esc_exit_internal("url-sim");
+    if (!did) bs_log_ns(@"esc_exit state=none source=url-sim");
+    g_esc_handled = bs_app_escape_down();
+    g_esc_prev_down = g_esc_handled;
+    return did;
+}
+void bs_esc_poll(void) {
+    bs_esc_refresh_timer();
+    BOOL down = bs_app_escape_down();
+    if (!down) {
+        g_esc_prev_down = NO;
+        g_esc_handled = NO;
+        return;
+    }
+    if (g_esc_prev_down || g_esc_handled) {
+        g_esc_prev_down = YES; /* 按住不连发 */
+        return;
+    }
+    g_esc_prev_down = YES;
+    if (!bs_esc_any_state()) return;
+    g_esc_handled = YES;
+    if (g_menu_open || NSApp.modalWindow) {
+        bs_log_ns(@"esc ignored reason=menu_or_modal");
+        return;
+    }
+    if (bs_esc_modifiers_down()) {
+        bs_log_ns(@"esc ignored reason=modifiers");
+        return;
+    }
+    bs_esc_exit_internal("poll");
 }
 
 /* ================= 自验证据（离屏，不抢前台、不触发 TCC） ================= */

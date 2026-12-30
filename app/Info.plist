@@ -9,9 +9,9 @@
 	<key>CFBundleIdentifier</key>
 	<string>com.waityan.bloodsnap</string>
 	<key>CFBundleVersion</key>
-	<string>12</string>
+	<string>13</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.2</string>
+	<string>0.3.3</string>
 	<key>CFBundleExecutable</key>
 	<string>BloodSnap</string>
 	<key>CFBundleIconFile</key>

@@ -19,13 +19,16 @@
  *   drag bottom-right corner resize, aspect locked, top-left anchored
  *   double-click             copy image back to clipboard (PNG)
  *   hover                    ✕ button appears top-left; click closes
- *   Esc or Cmd+W (when key)  close this pin
+ *   Esc                      exit topmost state (central bs_esc;
+ *                            pin is last priority, key or not)
+ *   Cmd+W (when key)         close this pin
  *   +/- keys (when key)      zoom;  [ ] keys opacity
  */
 #import <AppKit/AppKit.h>
 #include "bs_i18n.h"
 #include "pin_logic.h"
 #include "pin_shim.h"
+#include "bs_esc.h"
 
 @class BSPinWindow;
 
@@ -41,6 +44,7 @@
 
 static BSPinRegistry gRegistry;
 static NSMutableDictionary<NSNumber *, BSPinWindow *> *gWindows;
+static NSMutableArray<NSNumber *> *gOrder; /* 创建序，Esc 关最上层兜底 */
 static BSPinClosedCallback gClosedCb;
 static void *gClosedCtx;
 static BOOL gInit = NO;
@@ -49,6 +53,7 @@ static void bs_pin_ensure_init(void) {
     if (gInit) return;
     bs_pin_registry_init(&gRegistry);
     gWindows = [NSMutableDictionary dictionary];
+    gOrder = [NSMutableArray array];
     gInit = YES;
 }
 
@@ -175,7 +180,11 @@ static void bs_pin_apply_state(int id) {
     if (!s) return;
     NSString *chars = event.charactersIgnoringModifiers;
     unichar c = chars.length ? [chars characterAtIndex:0] : 0;
-    if (c == 27 || ((event.modifierFlags & NSEventModifierFlagCommand) && c == 'w')) {
+    if (c == 27) {
+        /* Esc 汇中央出口：按优先级只退最上层一个状态（贴图最末，
+           面板等开着时先退它们），本地+轮询闩锁防双关。 */
+        bs_esc_exit_topmost("key");
+    } else if ((event.modifierFlags & NSEventModifierFlagCommand) && c == 'w') {
         bs_pin_close(self.pinId);
     } else if (c == '+' || c == '=') {
         bs_pin_zoom(s, BS_PIN_ZOOM_STEP); bs_pin_apply_state(self.pinId);
@@ -252,7 +261,9 @@ static int bs_pin_create_nsimage(NSImage *image, double x, double y, double scal
     view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     win.contentView = view;
     gWindows[@(id)] = win;
+    [gOrder addObject:@(id)];
     [win orderFrontRegardless]; /* show without activating our app */
+    bs_esc_state_changed(); /* 有贴图状态：启动 Esc 轮询 */
     return id;
 }
 
@@ -292,8 +303,38 @@ bool bs_pin_close(int id) {
     if (!bs_pin_registry_close(&gRegistry, id)) return false;
     [w orderOut:nil];
     [gWindows removeObjectForKey:@(id)];
+    [gOrder removeObject:@(id)];
     if (gClosedCb) gClosedCb(id, gClosedCtx);
+    bs_esc_state_changed(); /* 无状态则停 Esc 轮询 */
     return true;
+}
+
+int bs_pin_close_topmost(void) {
+    bs_pin_ensure_init();
+    if (gWindows.count == 0) return 0;
+    /* key 的贴图优先（用户刚点过的那张） */
+    for (NSNumber *k in gOrder) {
+        BSPinWindow *w = gWindows[k];
+        if (w && w.isVisible && w.isKeyWindow) {
+            int id = k.intValue;
+            return bs_pin_close(id) ? id : 0;
+        }
+    }
+    /* 其次窗口序最前（orderedWindows 前到后） */
+    for (NSWindow *w in [NSApp orderedWindows]) {
+        if (![w isKindOfClass:[BSPinWindow class]] || !w.isVisible)
+            continue;
+        int id = ((BSPinWindow *)w).pinId;
+        if (gWindows[@(id)]) return bs_pin_close(id) ? id : 0;
+    }
+    /* 兜底：最近创建的一张（被长截图清场隐藏时 orderedWindows 无） */
+    for (NSNumber *k in gOrder.reverseObjectEnumerator) {
+        if (gWindows[k]) {
+            int id = k.intValue;
+            return bs_pin_close(id) ? id : 0;
+        }
+    }
+    return 0;
 }
 
 int bs_pin_close_all(void) {

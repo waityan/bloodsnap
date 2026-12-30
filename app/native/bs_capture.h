@@ -191,6 +191,7 @@ typedef void (*BSOverlayCallback)(int overlay_action, BSRect rect_points,
    必须在主线程调用;浮层关闭后回调。同一时刻只开一个,已开返回 false。 */
 bool bs_overlay_show(BSOverlayCallback cb, void *ctx);
 bool bs_overlay_is_open(void);
+bool bs_overlay_has_selection(void); /* Esc 日志区分选区前/后 */
 void bs_overlay_close(void); /* 不回调 */
 
 /* 抓图结果回调:PNG 字节(回调内有效,需留存请拷贝);error 非 NULL 时 bytes 为空。
@@ -215,6 +216,11 @@ bool bs_png_save_to_file(const uint8_t *png, size_t png_len, const char *path,
 /* 快捷键设置窗:五动作录制控件(点一下按下新组合即绑定)、冲突提示不覆盖、
    恢复默认按钮;每次成功变更自动:更新表 -> 重注册 -> 落盘默认配置路径,
    并回调 on_change(可为 NULL)。table 由调用方持有,须活过窗口期。 */
+/* 设置窗 Esc 出口（中央 bs_esc 调用）：is_visible 供轮询启停判定
+   （挂着选目录 sheet 时不算，Esc 先归 sheet）；esc 返回
+   0 无窗/有 sheet、1 取消改键录制、2 关闭设置窗。 */
+bool bs_settings_is_visible(void);
+int bs_settings_esc(void);
 typedef void (*BSHotkeyChangeCallback)(const BSHotkeyTable *table, void *ctx);
 void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
                              void *hotkey_ctx,

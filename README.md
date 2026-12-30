@@ -2,7 +2,7 @@
 
 A tiny macOS screenshot tool written in [Blood](https://blood.dev) with thin
 Objective-C shims for AppKit / ScreenCaptureKit / Vision. The whole `.app`
-is about **0.65 MB** — menu-bar resident, no Dock icon, single instance.
+is about **0.72 MB** — menu-bar resident, no Dock icon, single instance.
 
 UI language follows the system: Chinese systems get Chinese, everything
 else gets English. Force it with `BLOODSNAP_LANG=zh|en`.
@@ -26,6 +26,13 @@ else gets English. Force it with `BLOODSNAP_LANG=zh|en`.
 - **Annotate** — rectangle / ellipse (stroke or fill), arrow, pen, mosaic,
   text (double-click to edit, drag to move, Delete to remove), numbered
   markers, highlighter; colors, line widths, undo/redo.
+- **Esc exits the current operation** — region overlay (incl. OCR),
+  scroll-capture follow mode, annotate window (one Esc even while
+  editing text), permission prompt, settings (while recording a
+  hotkey, first Esc cancels recording), panel, and the topmost pin.
+  Works even when another app is frontmost (global key-state polling,
+  no Accessibility grant needed); one press exits only the topmost
+  state, holding Esc does not chain-close the rest.
 - **Custom hotkeys** for all five actions, with conflict detection.
 - **Settings** — launch at login, save folder, PNG/JPG, default action
   after capture, annotation defaults, optional `bloodsnap://` URL actions

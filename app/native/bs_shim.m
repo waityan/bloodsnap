@@ -10,6 +10,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <ServiceManagement/ServiceManagement.h>
 #include "bs_capture.h"
+#include "bs_esc.h"
 #include "bs_i18n.h"
 #import "bs_transient.h"
 #include "annotate.h"
@@ -1151,7 +1152,9 @@ static const char *bs_snap_kind_name(int kind) {
             return YES;
         }
         if (event.keyCode == 53) {
-            [self finishWithAction:BS_OVERLAY_CANCEL];
+            /* Esc 汇中央出口（优先级/闩锁/日志统一）；非 key 时
+               由全局轮询同一出口兜底。 */
+            bs_esc_exit_topmost("key");
             return YES;
         }
     }
@@ -1162,7 +1165,7 @@ static const char *bs_snap_kind_name(int kind) {
     double step = (event.modifierFlags & NSEventModifierFlagShift) ? 10 : 1;
     switch (event.keyCode) {
         case 53: /* Esc */
-            [self finishWithAction:BS_OVERLAY_CANCEL];
+            bs_esc_exit_topmost("key");
             return;
         case 36: case 76: /* Return/小键盘 Enter = 复制 */
             if (self.hasSelection) [self finishWithAction:bs_default_overlay_action()];
@@ -1193,6 +1196,9 @@ static const char *bs_snap_kind_name(int kind) {
 @end
 
 bool bs_overlay_is_open(void) { return g_overlay_panel != nil; }
+bool bs_overlay_has_selection(void) {
+    return g_overlay_view && g_overlay_view.hasSelection;
+}
 
 /* 所有出口(复制/保存/贴图/标注/OCR/滚动/取消/Esc/URL cancel/
    重触发重开)统一走此复位:窗口下屏 + 全部状态清零。 */
@@ -1208,6 +1214,7 @@ void bs_overlay_close(void) {
     g_overlay_view = nil;
     g_overlay_cb = NULL;
     g_overlay_ctx = NULL;
+    bs_esc_state_changed();
 }
 
 /* 浮层 panel 子类:无边框也要能成为 key window 收 Esc/回车。 */
@@ -1283,20 +1290,21 @@ bool bs_overlay_show(BSOverlayCallback cb, void *ctx) {
         NSApp.isActive, panel.frame.origin.x, panel.frame.origin.y,
         panel.frame.size.width, panel.frame.size.height,
         g_overlay_display_id, g_overlay_scale]);
+    bs_esc_state_changed(); /* 浮层状态：启动 Esc 全局轮询 */
     return panel.isVisible;
 }
 
 /* ================= 快捷键录制设置窗 ================= */
 
 @interface BSHotkeyRecorderButton : BSOpaqueButton
+@property (nonatomic) BOOL recording;
+- (void)cancelRecording;
 @property (nonatomic) int actionId;
 @property (nonatomic, copy) void (^onRecord)(int action, BSChord chord);
 @property (nonatomic, copy) NSString *boundTitle;
 @end
 
-@implementation BSHotkeyRecorderButton {
-    BOOL _recording;
-}
+@implementation BSHotkeyRecorderButton
 - (BOOL)acceptsFirstResponder { return YES; }
 - (void)mouseDown:(NSEvent *)event {
     (void)event;
@@ -1313,7 +1321,12 @@ bool bs_overlay_show(BSOverlayCallback cb, void *ctx) {
 }
 - (void)keyDown:(NSEvent *)event {
     if (!_recording) { [super keyDown:event]; return; }
-    if (event.keyCode == 53) { [self cancelRecording]; return; }
+    if (event.keyCode == 53) {
+        /* 录制中 Esc 只取消录制（中央出口 settings 分支处理），
+           再按一次才关设置窗。 */
+        bs_esc_exit_topmost("key");
+        return;
+    }
     /* 纯修饰键按下不算组合,等主键 */
     if (event.keyCode >= 54 && event.keyCode <= 63) return;
     BSChord chord = { event.keyCode,
@@ -1334,6 +1347,28 @@ static void bs_settings_log(NSString *msg) {
 /* 设置窗（2026-12-30 重做）：单页四组——快捷键/通用/标注/高级，
    即时生效、落 config.json 合并写回不冲其他键。窗口可滚动，
    证据渲染整页文档视图。 */
+/* 设置窗 Esc 快路径（key 时不等 30ms 轮询）：汇中央出口，
+   录制中先取消录制、否则关窗。类名与 bs_app.m 的
+   BSAppEscWindow 区分，防 ObjC 类名重复。 */
+@interface BSSettingsEscWindow : NSWindow
+@end
+@implementation BSSettingsEscWindow
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (event.type == NSEventTypeKeyDown && event.keyCode == 53 &&
+        !(event.modifierFlags & (NSEventModifierFlagCommand |
+            NSEventModifierFlagOption | NSEventModifierFlagControl |
+            NSEventModifierFlagShift))) {
+        bs_esc_exit_topmost("key");
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
+- (void)cancelOperation:(id)sender {
+    (void)sender;
+    bs_esc_exit_topmost("key");
+}
+@end
+
 @interface BSHotkeySettingsController : NSObject
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSView *docView;
@@ -1513,12 +1548,14 @@ static void bs_settings_log(NSString *msg) {
     __weak BSHotkeySettingsController *weak_c = self;
     [panel beginSheetModalForWindow:self.window
                   completionHandler:^(NSModalResponse r) {
+        bs_esc_state_changed(); /* sheet 已关（取消亦然） */
         if (r != NSModalResponseOK || !panel.URL) return;
         NSString *dir = panel.URL.path;
         BOOL ok = bs_config_set(@"save_dir", dir);
         bs_settings_log([NSString stringWithFormat:
             @"save_dir set %@ ok=%d via settings", dir, ok]);
         [weak_c refreshGeneral];
+        bs_esc_state_changed(); /* sheet 已关，恢复 Esc 轮询判定 */
     }];
 }
 - (void)pickFormat:(NSButton *)sender {
@@ -1744,6 +1781,26 @@ static void bs_settings_scroll_top(BSHotkeySettingsController *c,
         (tcc & 1) != 0, (tcc & 2) != 0]);
 }
 
+bool bs_settings_is_visible(void) {
+    /* 挂着 sheet（选保存目录）时 Esc 归 sheet，设置窗不算
+       Esc 状态；证据模式建窗不显示，isVisible 本就为假。 */
+    return g_settings && g_settings.window &&
+           g_settings.window.isVisible &&
+           !g_settings.window.attachedSheet;
+}
+int bs_settings_esc(void) {
+    if (!bs_settings_is_visible()) return 0;
+    for (BSHotkeyRecorderButton *b in g_settings.recorders) {
+        if (b.recording) {
+            [b cancelRecording];
+            return 1;
+        }
+    }
+    [g_settings.window orderOut:nil];
+    bs_esc_state_changed();
+    return 2;
+}
+
 void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
                              void *hotkey_ctx,
                              BSHotkeyChangeCallback on_change,
@@ -1762,10 +1819,11 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
             [c.window makeKeyAndOrderFront:nil];
         }
         bs_settings_scroll_top(c, "reopen");
+        bs_esc_state_changed();
         return;
     }
     CGFloat width = 560, docH = 1330;
-    NSWindow *window = [[NSWindow alloc]
+    NSWindow *window = [[BSSettingsEscWindow alloc]
         initWithContentRect:NSMakeRect(0, 0, width, 760)
                   styleMask:NSWindowStyleMaskTitled |
                             NSWindowStyleMaskClosable
@@ -2029,7 +2087,7 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
     y -= 52;
     bs_settings_label(BS_L(@"关于", @"About"), 20, y + 4, 170, content);
     NSTextField *about = bs_settings_label(
-        BS_L(@"BloodSnap 0.3.2 小截图工具", @"BloodSnap 0.3.2 screenshot tool"),
+        BS_L(@"BloodSnap 0.3.3 小截图工具", @"BloodSnap 0.3.3 screenshot tool"),
         198, y + 4, width - 218, content);
     about.font = [NSFont systemFontOfSize:13];
     y -= 36;
@@ -2050,6 +2108,7 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
     /* 打开时滚到顶部（非 flipped 文档：clip 原点 = docH - clipH，
        不是 docH，旧值把视口推到文档外导致真窗空白）。 */
     bs_settings_scroll_top(c, "build");
+    if (!g_settings_evidence_mode) bs_esc_state_changed();
 }
 
 /* 集成自验：离屏渲染快捷键设置窗内容为 PNG，不激活不置前。
