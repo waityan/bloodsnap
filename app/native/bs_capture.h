@@ -51,6 +51,13 @@ BSRect bs_rect_resize(BSRect r, int handle, double dx, double dy,
 int bs_hit_handle(BSRect r, BSPoint p, double tolerance);
 bool bs_point_in_rect(BSRect r, BSPoint p);
 bool bs_rect_is_valid(BSRect r); /* w>0 && h>0 且有限 */
+/* 贴边吸附:在 targets 中找与 v 距离 <= threshold 的最近值。
+   命中返回其下标且 *out_value=该目标值(精确贴边);未命中返回 -1
+   且 *out_value=v。has_exclude 时跳过与 exclude 精确相等的目标
+   (手柄微调时动边不吸自己的对边)。threshold<=0 视为禁用。 */
+int bs_snap_nearest(double v, const double *targets, int count,
+                    double threshold, double exclude, bool has_exclude,
+                    double *out_value);
 /* 点矩形 -> 像素矩形(scale=backingScaleFactor,向外取整) */
 BSIntRect bs_rect_to_pixels(BSRect r, double scale);
 /* AppKit 全局矩形(左下原点) -> 显示器内左上原点点矩形。
@@ -190,7 +197,8 @@ void bs_overlay_close(void); /* 不回调 */
    在主队列回调。首次调用会触发系统「屏幕录制」TCC 授权弹窗(用户最后一步)。 */
 typedef void (*BSCaptureCallback)(const uint8_t *png, size_t png_len,
                                   const char *error, void *ctx);
-/* 抓指定显示器内点矩形(ScreenCaptureKit,排除本程序窗口含浮层) */
+/* 抓指定显示器内点矩形(ScreenCaptureKit,只排除临时窗:框选浮层/
+   toast/跟拍边框/跟拍工具条;面板/设置/标注/贴图等普通窗进图) */
 void bs_capture_rect_png(uint32_t display_id, BSRect rect_points, double scale,
                          BSCaptureCallback cb, void *ctx);
 /* 抓鼠标所在显示器全屏 */

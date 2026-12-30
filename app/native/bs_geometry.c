@@ -106,6 +106,28 @@ int bs_hit_handle(BSRect r, BSPoint p, double tolerance) {
     return bs_point_in_rect(r, p) ? BS_HANDLE_MOVE : BS_HANDLE_NONE;
 }
 
+int bs_snap_nearest(double v, const double *targets, int count,
+                    double threshold, double exclude, bool has_exclude,
+                    double *out_value) {
+    if (out_value) *out_value = v;
+    if (!targets || count <= 0 || threshold <= 0 || !isfinite(v))
+        return -1;
+    int best = -1;
+    double best_dist = threshold;
+    for (int i = 0; i < count; i++) {
+        double t = targets[i];
+        if (!isfinite(t)) continue;
+        if (has_exclude && t == exclude) continue;
+        double dist = fabs(t - v);
+        if (dist <= best_dist) {
+            best = i;
+            best_dist = dist;
+        }
+    }
+    if (best >= 0 && out_value) *out_value = targets[best];
+    return best;
+}
+
 BSIntRect bs_rect_to_pixels(BSRect r, double scale) {
     if (scale <= 0) scale = 1;
     BSIntRect out;

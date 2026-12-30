@@ -14,6 +14,7 @@
 #include "annotate.h"
 #include "annotate_text_shim.h"
 #import "bs_opaque_button.h"
+#import "bs_transient.h"
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -149,11 +150,15 @@ int bs_app_long_prepare(double x, double y, double w, double h,
     int hidden = 0;
     for (NSWindow *win in [NSApp windows]) {
         if (!win.isVisible) continue;
-        /* 跟拍边框/工具条在 rect 外，不进抓帧、不吃滚动事件，不隐藏 */
-        if (win.title && ([win.title isEqualToString:@"BloodSnap 跟拍边框"] ||
-                          [win.title isEqualToString:@"BloodSnap 跟拍工具条"] ||
-                          [win.title isEqualToString:@"BloodSnap Follow Frame"] ||
-                          [win.title isEqualToString:@"BloodSnap Follow Toolbar"]))
+        /* 跟拍边框/工具条在 rect 外，不进抓帧、不吃滚动事件，不
+           隐藏。按登记表 role 识别，不靠中英标题；toast 虽也是临时
+           窗仍隐藏（防盖住 rect 中心吃滚动事件）。注意：普通窗
+           （面板/设置/标注/贴图）在此仍隐藏——这是滚动清场防吃
+           滚动事件/静态窗污染拼接，与静帧抓屏只排除临时窗是两回事，
+           会话结束 long_restore 逐窗恢复。 */
+        NSString *role = bs_transient_role(win);
+        if ([role isEqualToString:@"follow-border"] ||
+            [role isEqualToString:@"follow-toolbar"])
             continue;
         if (win.level >= NSStatusWindowLevel) continue; /* 菜单栏项等系统窗不动 */
         NSString *cls = NSStringFromClass(win.class);
@@ -1022,6 +1027,8 @@ static void bs_build_menu(void) {
 static NSWindow *g_panel = nil;
 static NSMutableArray<NSButton *> *g_panel_buttons = nil;
 static NSMutableArray<NSButton *> *g_panel_auth = nil;
+static NSTimer *g_panel_auth_timer = nil;
+static int g_panel_last_tcc = -1; /* -1 未采样 */
 /* 网格顺序：框选/全屏/滚动/OCR/贴图/关闭贴图(tag 7) */
 static const int kPanelGrid[6] = {0, 1, 4, 3, 2, 7};
 static NSString *bs_panel_button_name(int tag) {
@@ -1045,6 +1052,55 @@ static NSString *bs_panel_button_icon(int tag) {
         case 7: return @"pin.slash";
         default: return @"camera";
     }
+}
+/* 面板授权状态行刷新（与设置窗/权限窗同口径 bs_app_permission_status
+   = CGPreflightScreenCaptureAccess + AXIsProcessTrusted 原始值）。
+   面板打开期间 1s 轮询（bs_show_panel 启动、隐藏自停）：用户去系统
+   设置拨开关回来即变绿，不用重启 app。状态变化记一行日志。 */
+static int bs_panel_refresh_auth(void) {
+    int tcc = bs_app_permission_status();
+    if (g_panel_last_tcc >= 0 && tcc != g_panel_last_tcc) {
+        bs_log_ns([NSString stringWithFormat:
+            @"permission state changed screen=%d->%d ax=%d->%d via=panel",
+            (g_panel_last_tcc & 1) != 0, (tcc & 1) != 0,
+            (g_panel_last_tcc & 2) != 0, (tcc & 2) != 0]);
+    }
+    g_panel_last_tcc = tcc;
+    if (!g_panel_auth) return tcc;
+    struct { NSString *name; BOOL granted; } rows[2] = {
+        {BS_L(@"屏幕录制", @"Screen Recording"), (tcc & 1) != 0},
+        {BS_L(@"辅助功能", @"Accessibility"), (tcc & 2) != 0},
+    };
+    for (int i = 0; i < 2 && i < (int)g_panel_auth.count; i++) {
+        NSString *state = rows[i].granted
+            ? BS_L(@"已授权", @"Granted")
+            : BS_L(@"未授权", @"Not granted");
+        NSString *full = [NSString stringWithFormat:@"● %@ %@",
+                          rows[i].name, state];
+        NSMutableAttributedString *t =
+            [[NSMutableAttributedString alloc] initWithString:full];
+        [t addAttribute:NSFontAttributeName
+                  value:[NSFont systemFontOfSize:12]
+                  range:NSMakeRange(0, full.length)];
+        [t addAttribute:NSForegroundColorAttributeName
+                  value:rows[i].granted
+                      ? [NSColor colorWithSRGBRed:0.1 green:0.65
+                                             blue:0.25 alpha:1]
+                      : [NSColor colorWithSRGBRed:0.85 green:0.15
+                                             blue:0.1 alpha:1]
+                  range:NSMakeRange(0, 1)];
+        NSMutableParagraphStyle *ps =
+            [[NSMutableParagraphStyle alloc] init];
+        ps.alignment = NSTextAlignmentCenter;
+        [t addAttribute:NSParagraphStyleAttributeName value:ps
+                  range:NSMakeRange(0, t.length)];
+        g_panel_auth[i].attributedTitle = t;
+        g_panel_auth[i].toolTip = rows[i].granted
+            ? BS_L(@"已授权", @"Granted")
+            : BS_L(@"点击打开系统设置隐私页",
+                   @"Click to open the privacy settings page");
+    }
+    return tcc;
 }
 static void bs_panel_refresh_titles(void) {
     if (!g_panel_buttons) return;
@@ -1077,42 +1133,7 @@ static void bs_panel_refresh_titles(void) {
                   range:NSMakeRange(0, t.length)];
         g_panel_buttons[i].attributedTitle = t;
     }
-    if (g_panel_auth) {
-        int tcc = bs_app_permission_status();
-        struct { NSString *name; BOOL granted; } rows[2] = {
-            {BS_L(@"屏幕录制", @"Screen Recording"), (tcc & 1) != 0},
-            {BS_L(@"辅助功能", @"Accessibility"), (tcc & 2) != 0},
-        };
-        for (int i = 0; i < 2 && i < (int)g_panel_auth.count; i++) {
-            NSString *state = rows[i].granted
-                ? BS_L(@"已授权", @"Granted")
-                : BS_L(@"未授权", @"Not granted");
-            NSString *full = [NSString stringWithFormat:@"● %@ %@",
-                              rows[i].name, state];
-            NSMutableAttributedString *t =
-                [[NSMutableAttributedString alloc] initWithString:full];
-            [t addAttribute:NSFontAttributeName
-                      value:[NSFont systemFontOfSize:12]
-                      range:NSMakeRange(0, full.length)];
-            [t addAttribute:NSForegroundColorAttributeName
-                      value:rows[i].granted
-                          ? [NSColor colorWithSRGBRed:0.1 green:0.65
-                                                 blue:0.25 alpha:1]
-                          : [NSColor colorWithSRGBRed:0.85 green:0.15
-                                                 blue:0.1 alpha:1]
-                      range:NSMakeRange(0, 1)];
-            NSMutableParagraphStyle *ps =
-                [[NSMutableParagraphStyle alloc] init];
-            ps.alignment = NSTextAlignmentCenter;
-            [t addAttribute:NSParagraphStyleAttributeName value:ps
-                      range:NSMakeRange(0, t.length)];
-            g_panel_auth[i].attributedTitle = t;
-            g_panel_auth[i].toolTip = rows[i].granted
-                ? BS_L(@"已授权", @"Granted")
-                : BS_L(@"点击打开系统设置隐私页",
-                       @"Click to open the privacy settings page");
-        }
-    }
+    bs_panel_refresh_auth();
 }
 static void bs_build_panel(void) {
     CGFloat W = 344, pad = 16, headerH = 44, cellH = 72, gap = 10;
@@ -1141,7 +1162,7 @@ static void bs_build_panel(void) {
     name.font = [NSFont boldSystemFontOfSize:17];
     name.frame = NSMakeRect(pad + 46, headerY + 20, 150, 22);
     [content addSubview:name];
-    NSTextField *ver = [NSTextField labelWithString:@"0.3.0"];
+    NSTextField *ver = [NSTextField labelWithString:@"0.3.1"];
     ver.font = [NSFont systemFontOfSize:12];
     ver.textColor = [NSColor secondaryLabelColor];
     ver.frame = NSMakeRect(pad + 46, headerY + 2, 150, 16);
@@ -1200,11 +1221,29 @@ static void bs_show_panel(void) {
     [NSApp activateIgnoringOtherApps:YES];
     [g_panel orderFrontRegardless];
     [g_panel makeKeyAndOrderFront:nil];
+    int tcc = bs_panel_refresh_auth();
     bs_log_ns([NSString stringWithFormat:
-        @"panel shown windowNumber=%ld visible=%d key=%d frame=%.0f,%.0f %.0fx%.0f",
+        @"panel shown windowNumber=%ld visible=%d key=%d frame=%.0f,%.0f %.0fx%.0f "
+        @"auth screen=%d ax=%d (CGPreflightScreenCaptureAccess=%d "
+        @"AXIsProcessTrusted=%d)",
         (long)g_panel.windowNumber, g_panel.isVisible, g_panel.isKeyWindow,
         g_panel.frame.origin.x, g_panel.frame.origin.y,
-        g_panel.frame.size.width, g_panel.frame.size.height]);
+        g_panel.frame.size.width, g_panel.frame.size.height,
+        (tcc & 1) != 0, (tcc & 2) != 0,
+        CGPreflightScreenCaptureAccess(), AXIsProcessTrusted()]);
+    /* 授权状态 1s 轮询：面板可见期间刷新，隐藏后自停。 */
+    if (!g_panel_auth_timer) {
+        g_panel_auth_timer = [NSTimer
+            scheduledTimerWithTimeInterval:1.0 repeats:YES
+            block:^(NSTimer *timer) {
+                if (!g_panel || !g_panel.isVisible) {
+                    [timer invalidate];
+                    g_panel_auth_timer = nil;
+                    return;
+                }
+                bs_panel_refresh_auth();
+            }];
+    }
 }
 void bs_app_show_panel(void) { bs_show_panel(); }
 static void bs_hide_panel_if_shown(void) {
@@ -1222,7 +1261,7 @@ int bs_app_init(void) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         bs_log_ns([NSString stringWithFormat:
-            @"BloodSnap 0.3.0 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
+            @"BloodSnap 0.3.1 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
         bs_log_ns([NSString stringWithFormat:@"launch args=%@ pid=%d",
             [[NSProcessInfo processInfo].arguments
                 componentsJoinedByString:@" "],
@@ -1589,6 +1628,10 @@ void bs_app_follow_show(double x, double y, double w, double h) {
     g_follow_action = 0;
     g_follow_active = YES;
     g_avoid_active = YES;
+    /* 临时窗登记：抓帧 filter 只排除它们（边框本在选区外，工具条
+       钳位重叠选区时也不进帧）；普通窗不登记、保留进图。 */
+    bs_transient_mark(g_follow_border, @"follow-border");
+    bs_transient_mark(g_follow_bar, @"follow-toolbar");
     [g_follow_border orderFrontRegardless];
     [g_follow_bar orderFrontRegardless];
     bs_log_ns([NSString stringWithFormat:
@@ -1727,7 +1770,11 @@ void bs_app_toast(const uint8_t *utf8, size_t len) {
                                             encoding:NSUTF8StringEncoding];
     if (!text) return;
     bs_log_ns([NSString stringWithFormat:@"toast: %@", text]);
-    if (g_toast) { [g_toast orderOut:nil]; g_toast = nil; }
+    if (g_toast) {
+        [g_toast orderOut:nil];
+        bs_transient_unmark(g_toast);
+        g_toast = nil;
+    }
     NSTextField *label = [NSTextField labelWithString:text];
     label.font = [NSFont systemFontOfSize:13];
     label.textColor = [NSColor whiteColor];
@@ -1766,11 +1813,16 @@ void bs_app_toast(const uint8_t *utf8, size_t len) {
     content.layer.cornerRadius = 10;
     [content addSubview:label];
     g_toast.contentView = content;
+    bs_transient_mark(g_toast, @"toast"); /* 临时窗：抓屏排除 */
     [g_toast orderFrontRegardless];
     NSPanel *panel = g_toast;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.8 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        if (g_toast == panel) { [panel orderOut:nil]; g_toast = nil; }
+        if (g_toast == panel) {
+            [panel orderOut:nil];
+            bs_transient_unmark(panel);
+            g_toast = nil;
+        }
     });
 }
 

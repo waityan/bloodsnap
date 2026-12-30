@@ -10,10 +10,23 @@
 #import <dispatch/dispatch.h>
 
 #include "ScrollCaptureShim.h"
+#import "bs_transient.h"
+#include <math.h>
 #include <unistd.h>
 
 struct SCSContext {
     CGRect rect; // global display points
+    // Cached capture filter (CFRetain'ed SCContentFilter) + the
+    // transient-window snapshot it was built from. Rebuilt only when
+    // the snapshot changes: follow polling grabs a frame every ~33ms
+    // and enumerating shareable content per frame would be wasteful.
+    // The filter excludes only transient windows (region overlay,
+    // toast, follow border/toolbar); ordinary own windows (panel,
+    // settings, annotate, pins) stay in frame like still captures.
+    void *filter;
+    void *filter_snapshot; // CFRetain'ed NSDictionary
+    CGRect display_frame;  // global frame of the filter's display
+    double scale;
 };
 
 int scs_permission_status(void) {
@@ -47,6 +60,9 @@ SCSContext *scs_create(double x, double y, double width, double height) {
 }
 
 void scs_destroy(SCSContext *ctx) {
+    if (!ctx) return;
+    if (ctx->filter) CFRelease(ctx->filter);
+    if (ctx->filter_snapshot) CFRelease(ctx->filter_snapshot);
     free(ctx);
 }
 
@@ -74,17 +90,82 @@ int scs_capture(SCSContext *ctx, uint8_t *out_rgba, uint32_t cap,
     if (!CGPreflightScreenCaptureAccess()) {
         return SCS_ERR_NO_PERMISSION;
     }
+    // Filtered capture (was captureImageInRect with no filter):
+    // exclude only transient windows so the follow border/toolbar
+    // (and overlay/toast) never enter a frame even when clamped over
+    // the rect, while ordinary own windows inside the rect are kept,
+    // matching still captures. Filter cached per context, rebuilt
+    // when the transient registry snapshot changes.
+    NSDictionary<NSNumber *, NSString *> *snapshot =
+        bs_transient_snapshot();
+    NSDictionary *cachedSnapshot =
+        (__bridge NSDictionary *)ctx->filter_snapshot;
+    if (!ctx->filter || ![snapshot isEqualToDictionary:cachedSnapshot]) {
+        __block SCContentFilter *filter = nil;
+        __block CGRect displayFrame = CGRectZero;
+        __block NSError *contentError = nil;
+        dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
+        CGPoint center = CGPointMake(CGRectGetMidX(ctx->rect),
+                                     CGRectGetMidY(ctx->rect));
+        [SCShareableContent getShareableContentWithCompletionHandler:
+            ^(SCShareableContent *content, NSError *err) {
+                if (content && !err) {
+                    SCDisplay *display = nil;
+                    for (SCDisplay *d in content.displays) {
+                        if (CGRectContainsPoint(d.frame, center)) {
+                            display = d;
+                            break;
+                        }
+                    }
+                    if (!display) display = content.displays.firstObject;
+                    if (display) {
+                        displayFrame = display.frame;
+                        filter = bs_capture_filter(content, display,
+                                                   snapshot, @"scroll",
+                                                   NO);
+                    }
+                }
+                contentError = err;
+                dispatch_semaphore_signal(contentSem);
+            }];
+        if (dispatch_semaphore_wait(
+                contentSem,
+                dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
+            return SCS_ERR_TIMEOUT;
+        }
+        if (!filter || contentError) {
+            return SCS_ERR_CAPTURE_FAILED;
+        }
+        if (ctx->filter) CFRelease(ctx->filter);
+        if (ctx->filter_snapshot) CFRelease(ctx->filter_snapshot);
+        ctx->filter = (__bridge_retained void *)filter;
+        ctx->filter_snapshot = (__bridge_retained void *)snapshot;
+        ctx->display_frame = displayFrame;
+        ctx->scale = scs_backing_scale(ctx);
+    }
+    SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
+    // sourceRect is display-local points; ctx->rect is global.
+    config.sourceRect = CGRectMake(
+        ctx->rect.origin.x - ctx->display_frame.origin.x,
+        ctx->rect.origin.y - ctx->display_frame.origin.y,
+        ctx->rect.size.width, ctx->rect.size.height);
+    config.width = (size_t)lround(ctx->rect.size.width * ctx->scale);
+    config.height = (size_t)lround(ctx->rect.size.height * ctx->scale);
+    config.showsCursor = NO;
     __block CGImageRef image = NULL;
     __block NSError *error = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    [SCScreenshotManager captureImageInRect:ctx->rect
-                          completionHandler:^(CGImageRef img, NSError *err) {
-                              if (img) {
-                                  image = CGImageRetain(img);
-                              }
-                              error = err;
-                              dispatch_semaphore_signal(sem);
-                          }];
+    [SCScreenshotManager captureImageWithFilter:
+                             (__bridge SCContentFilter *)ctx->filter
+                                  configuration:config
+                              completionHandler:
+        ^(CGImageRef img, NSError *err) {
+            if (img) {
+                image = CGImageRetain(img);
+            }
+            error = err;
+            dispatch_semaphore_signal(sem);
+        }];
     if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
         return SCS_ERR_TIMEOUT;
     }

@@ -11,6 +11,7 @@
 #import <ServiceManagement/ServiceManagement.h>
 #include "bs_capture.h"
 #include "bs_i18n.h"
+#import "bs_transient.h"
 #include "annotate.h"
 #import "bs_opaque_button.h"
 #include <string.h>
@@ -339,11 +340,102 @@ bool bs_save_selftest_format(const uint8_t *png, size_t png_len,
     return magic;
 }
 
+/* ================= 临时窗登记（bs_transient.h） =================
+   只排除抓屏过程自身的 UI（框选浮层/toast/跟拍边框/跟拍工具条），
+   面板/设置/标注/贴图/权限窗等普通窗必须能截进图。登记键为
+   NSWindow.windowNumber，抓屏时与 SCWindow.windowID 硬对照，
+   不靠中英标题匹配。 */
+
+static NSMutableDictionary<NSNumber *, NSString *> *g_transient = nil;
+
+void bs_transient_mark(NSWindow *window, NSString *role) {
+    if (!window || !role) return;
+    if (!g_transient) g_transient = [NSMutableDictionary dictionary];
+    g_transient[@(window.windowNumber)] = role;
+    window.identifier =
+        [@"bloodsnap.transient." stringByAppendingString:role];
+}
+void bs_transient_unmark(NSWindow *window) {
+    if (!window || !g_transient) return;
+    [g_transient removeObjectForKey:@(window.windowNumber)];
+}
+BOOL bs_transient_is_marked(NSWindow *window) {
+    return bs_transient_role(window) != nil;
+}
+NSString *bs_transient_role(NSWindow *window) {
+    if (!window || !g_transient) return nil;
+    return g_transient[@(window.windowNumber)];
+}
+NSDictionary<NSNumber *, NSString *> *bs_transient_snapshot(void) {
+    if (!g_transient || g_transient.count == 0) return @{};
+    /* 剔除已销毁窗的陈旧登记，防 windowNumber 复用误排除新窗。 */
+    NSMutableSet<NSNumber *> *live = [NSMutableSet set];
+    for (NSWindow *win in [NSApp windows])
+        [live addObject:@(win.windowNumber)];
+    for (NSNumber *num in [g_transient.allKeys copy])
+        if (![live containsObject:num])
+            [g_transient removeObjectForKey:num];
+    return [g_transient copy];
+}
+
+SCContentFilter *bs_capture_filter(
+        SCShareableContent *content, SCDisplay *display,
+        NSDictionary<NSNumber *, NSString *> *snapshot,
+        NSString *context, BOOL logEveryTime) {
+    NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
+    NSMutableArray<NSString *> *excludedRoles = [NSMutableArray array];
+    NSMutableArray<NSString *> *keptTitles = [NSMutableArray array];
+    pid_t pid = getpid();
+    int keptOwn = 0;
+    int excludedOffscreen = 0;
+    for (SCWindow *w in content.windows) {
+        if (w.owningApplication.processID != pid) continue;
+        NSString *role = snapshot[@(w.windowID)];
+        if (role) {
+            [excluded addObject:w];
+            [excludedRoles addObject:role];
+        } else if (!w.isOnScreen) {
+            /* 已关闭/隐藏的自家窗仍可能出现在 content.windows
+               （如框选浮层关闭后立刻抓图）：离屏窗一律排除，防幽灵
+               压暗层进图；屏幕上看不见的窗本就不该进截图。 */
+            [excluded addObject:w];
+            excludedOffscreen++;
+        } else {
+            keptOwn++;
+            NSString *title = [w.title
+                stringByReplacingOccurrencesOfString:@"\n"
+                                          withString:@" "];
+            if (title.length) [keptTitles addObject:title];
+        }
+    }
+    NSString *line = [NSString stringWithFormat:
+        @"capture filter context=%@ excluded=[%@] "
+        @"excluded_offscreen=%d kept_own=%d kept=[%@]",
+        context, [excludedRoles componentsJoinedByString:@","],
+        excludedOffscreen, keptOwn,
+        [keptTitles componentsJoinedByString:@","]];
+    if (logEveryTime) {
+        bs_shim_log(line);
+    } else {
+        /* 滚动抓帧高频：同一排除/保留集合只记一行，变化再记。 */
+        static NSString *lastScrollLine = nil;
+        if (![line isEqualToString:lastScrollLine]) {
+            lastScrollLine = [line copy];
+            bs_shim_log(line);
+        }
+    }
+    return [[SCContentFilter alloc] initWithDisplay:display
+                                   excludingWindows:excluded];
+}
+
 /* ================= ScreenCaptureKit 抓图 ================= */
 
 static void bs_capture_display_rect(uint32_t display_id, BSRect rect_points,
-                                    double scale,
+                                    double scale, NSString *context,
                                     BSCaptureCallback cb, void *ctx) {
+    /* 登记快照在调用线程（主线程）取，回调队列只读快照。 */
+    NSDictionary<NSNumber *, NSString *> *snapshot =
+        bs_transient_snapshot();
     [SCShareableContent getShareableContentWithCompletionHandler:
         ^(SCShareableContent *content, NSError *error) {
         if (error || !content) {
@@ -364,14 +456,10 @@ static void bs_capture_display_rect(uint32_t display_id, BSRect rect_points,
             });
             return;
         }
-        /* 排除本程序全部窗口(浮层/贴图/设置窗都不进截图) */
-        NSMutableArray<SCWindow *> *own = [NSMutableArray array];
-        pid_t pid = getpid();
-        for (SCWindow *w in content.windows)
-            if (w.owningApplication.processID == pid) [own addObject:w];
-        SCContentFilter *filter =
-            [[SCContentFilter alloc] initWithDisplay:display
-                                    excludingWindows:own];
+        /* 只排除临时窗（框选浮层/toast/跟拍边框/工具条）；
+           面板/设置/标注/贴图/权限窗等普通窗保留进图。 */
+        SCContentFilter *filter = bs_capture_filter(
+            content, display, snapshot, context, YES);
         SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
         BSIntRect px = bs_rect_to_pixels(rect_points, scale);
         config.sourceRect = CGRectMake(rect_points.x, rect_points.y,
@@ -405,7 +493,7 @@ static void bs_capture_display_rect(uint32_t display_id, BSRect rect_points,
 
 void bs_capture_rect_png(uint32_t display_id, BSRect rect_points, double scale,
                          BSCaptureCallback cb, void *ctx) {
-    bs_capture_display_rect(display_id, rect_points, scale, cb, ctx);
+    bs_capture_display_rect(display_id, rect_points, scale, @"rect", cb, ctx);
 }
 
 static NSScreen *bs_screen_under_mouse(void) {
@@ -422,7 +510,8 @@ void bs_capture_fullscreen_png(BSCaptureCallback cb, void *ctx) {
     NSScreen *screen = bs_screen_under_mouse();
     BSRect rect = {0, 0, screen.frame.size.width, screen.frame.size.height};
     bs_capture_display_rect(bs_display_id_of_screen(screen), rect,
-                            screen.backingScaleFactor, cb, ctx);
+                            screen.backingScaleFactor, @"fullscreen",
+                            cb, ctx);
 }
 
 /* ================= 框选浮层 ================= */
@@ -441,13 +530,35 @@ static double g_overlay_scale = 1;
 @property (nonatomic) BSRect hoverWindow;    /* 悬停窗口高亮(无选区时) */
 @property (nonatomic) BOOL hasHoverWindow;
 @property (nonatomic, strong) NSMutableArray<NSButton *> *toolbar;
+/* 贴边吸附:浮层打开时收集目标边(屏幕/可见区/窗口边) */
+- (void)collectSnapTargetsForScreen:(NSScreen *)screen;
+/* 离屏证据:在选区左/上边显示吸附参考线 */
+- (void)showEvidenceSnapLines;
 @end
+
+/* 吸附目标种类(日志/参考线用) */
+enum { BS_SNAP_SCREEN = 0, BS_SNAP_VISIBLE = 1, BS_SNAP_WINDOW = 2 };
+#define BS_SNAP_THRESHOLD 8.0
+#define BS_SNAP_MAX_TARGETS 1024
 
 @implementation BSOverlayView {
     NSPoint _dragStartView;   /* 视图坐标(左下原点) */
     BSRect _dragStartSel;
     int _dragHandle;          /* -2=新建选区,-1=无,>=0 手柄/移动 */
     BOOL _dragMoved;
+    /* 贴边吸附目标边(显示器内点坐标):竖线 x / 横线 y + 种类 */
+    double _snapX[BS_SNAP_MAX_TARGETS];
+    int _snapXKind[BS_SNAP_MAX_TARGETS];
+    int _snapXCount;
+    double _snapY[BS_SNAP_MAX_TARGETS];
+    int _snapYKind[BS_SNAP_MAX_TARGETS];
+    int _snapYCount;
+    /* 当前吸附参考线(每轴至多两条:起/终边或左/右) */
+    double _lineX[2]; int _lineXKind[2]; BOOL _lineXOn[2];
+    double _lineY[2]; int _lineYKind[2]; BOOL _lineYOn[2];
+    BSPoint _dragStartDisplay; /* 新建选区起点(已吸附) */
+    BOOL _startSnapXOn; int _startSnapXKind;
+    BOOL _startSnapYOn; int _startSnapYKind;
 }
 
 - (BOOL)acceptsFirstResponder { return YES; }
@@ -494,6 +605,144 @@ static double g_overlay_scale = 1;
         }
     }
     return self;
+}
+
+
+/* ===== 贴边吸附（2026-12-30 用户令「截图的时候，要能自动贴边」）=====
+   拖拽新建选区（起/终点）+ 八手柄微调（动边）+ 框内移动（任一边）
+   在 8pt 内吸附到：屏幕四边、visibleFrame 四边、其他窗口四边
+   （含本 app 普通窗如操作面板——截面板贴边正是要吸它；排除本 app
+   临时窗与桌面元素）。命中画实色参考线贯穿浮层；按住 Option
+   临时禁用；方向键微移不吸附（精确移动）；悬停整窗/单击选整窗不变。 */
+- (void)addSnapX:(double)v kind:(int)kind {
+    if (v < 0 || v > self.bounds.size.width) return;
+    for (int i = 0; i < _snapXCount; i++)
+        if (_snapX[i] == v) return;
+    if (_snapXCount >= BS_SNAP_MAX_TARGETS) return;
+    _snapX[_snapXCount] = v;
+    _snapXKind[_snapXCount] = kind;
+    _snapXCount++;
+}
+- (void)addSnapY:(double)v kind:(int)kind {
+    if (v < 0 || v > self.bounds.size.height) return;
+    for (int i = 0; i < _snapYCount; i++)
+        if (_snapY[i] == v) return;
+    if (_snapYCount >= BS_SNAP_MAX_TARGETS) return;
+    _snapY[_snapYCount] = v;
+    _snapYKind[_snapYCount] = kind;
+    _snapYCount++;
+}
+- (void)collectSnapTargetsForScreen:(NSScreen *)screen {
+    _snapXCount = 0;
+    _snapYCount = 0;
+    CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
+    [self addSnapX:0 kind:BS_SNAP_SCREEN];
+    [self addSnapX:W kind:BS_SNAP_SCREEN];
+    [self addSnapY:0 kind:BS_SNAP_SCREEN];
+    [self addSnapY:H kind:BS_SNAP_SCREEN];
+    NSRect vis = screen.visibleFrame, frame = screen.frame;
+    [self addSnapX:vis.origin.x - frame.origin.x kind:BS_SNAP_VISIBLE];
+    [self addSnapX:NSMaxX(vis) - frame.origin.x kind:BS_SNAP_VISIBLE];
+    [self addSnapY:H - (NSMaxY(vis) - frame.origin.y)
+              kind:BS_SNAP_VISIBLE];
+    [self addSnapY:H - (vis.origin.y - frame.origin.y)
+              kind:BS_SNAP_VISIBLE];
+    CGRect disp = CGDisplayBounds(g_overlay_display_id);
+    NSDictionary<NSNumber *, NSString *> *transient =
+        bs_transient_snapshot();
+    CFArrayRef list = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly |
+        kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!list) return;
+    for (NSDictionary *info in (__bridge NSArray *)list) {
+        if ([info[(id)kCGWindowLayer] intValue] != 0) continue;
+        if ([info[(id)kCGWindowAlpha] doubleValue] <= 0) continue;
+        /* 本 app 临时窗（浮层自身/toast/跟拍）不作吸附目标 */
+        NSNumber *num = info[(id)kCGWindowNumber];
+        if (num && transient[num]) continue;
+        CGRect b;
+        if (!CGRectMakeWithDictionaryRepresentation(
+                (__bridge CFDictionaryRef)info[(id)kCGWindowBounds], &b))
+            continue;
+        if (b.size.width < 20 || b.size.height < 20) continue;
+        if (b.size.width > disp.size.width * 0.99 &&
+            b.size.height > disp.size.height * 0.99) continue;
+        double x = b.origin.x - disp.origin.x;
+        double y = b.origin.y - disp.origin.y;
+        [self addSnapX:x kind:BS_SNAP_WINDOW];
+        [self addSnapX:x + b.size.width kind:BS_SNAP_WINDOW];
+        [self addSnapY:y kind:BS_SNAP_WINDOW];
+        [self addSnapY:y + b.size.height kind:BS_SNAP_WINDOW];
+    }
+    CFRelease(list);
+    bs_shim_log([NSString stringWithFormat:
+        @"snap targets x=%d y=%d threshold=%.0f", _snapXCount,
+        _snapYCount, BS_SNAP_THRESHOLD]);
+}
+- (void)clearSnapLines {
+    _lineXOn[0] = _lineXOn[1] = NO;
+    _lineYOn[0] = _lineYOn[1] = NO;
+}
+- (void)showEvidenceSnapLines {
+    [self clearSnapLines];
+    _lineX[0] = self.selection.x;
+    _lineXKind[0] = BS_SNAP_WINDOW;
+    _lineXOn[0] = YES;
+    _lineX[1] = self.selection.x + self.selection.w;
+    _lineXKind[1] = BS_SNAP_WINDOW;
+    _lineXOn[1] = YES;
+    _lineY[0] = self.selection.y;
+    _lineYKind[0] = BS_SNAP_WINDOW;
+    _lineYOn[0] = YES;
+}
+static const char *bs_snap_kind_name(int kind) {
+    return kind == BS_SNAP_SCREEN ? "screen"
+         : kind == BS_SNAP_VISIBLE ? "visible" : "window";
+}
+/* 单值吸附：命中返回 YES 并回填吸附值/种类。exclude 为对边值
+   （手柄微调动边不吸自己对边），hasExclude=NO 时不排除。 */
+- (BOOL)snapValueX:(double)v out:(double *)out kind:(int *)kind
+           exclude:(double)exclude hasExclude:(BOOL)hasExclude {
+    double snapped = v;
+    int idx = bs_snap_nearest(v, _snapX, _snapXCount,
+                              BS_SNAP_THRESHOLD, exclude, hasExclude,
+                              &snapped);
+    if (idx < 0) return NO;
+    if (out) *out = snapped;
+    if (kind) *kind = _snapXKind[idx];
+    return YES;
+}
+- (BOOL)snapValueY:(double)v out:(double *)out kind:(int *)kind
+           exclude:(double)exclude hasExclude:(BOOL)hasExclude {
+    double snapped = v;
+    int idx = bs_snap_nearest(v, _snapY, _snapYCount,
+                              BS_SNAP_THRESHOLD, exclude, hasExclude,
+                              &snapped);
+    if (idx < 0) return NO;
+    if (out) *out = snapped;
+    if (kind) *kind = _snapYKind[idx];
+    return YES;
+}
+- (void)logSnapApplied {
+    if (!_lineXOn[0] && !_lineXOn[1] && !_lineYOn[0] && !_lineYOn[1])
+        return;
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    const char *xNames[2] = {"x0", "x1"};
+    const char *yNames[2] = {"y0", "y1"};
+    for (int i = 0; i < 2; i++) {
+        if (_lineXOn[i])
+            [parts addObject:[NSString stringWithFormat:
+                @"%s=%.0f(%s)", xNames[i], _lineX[i],
+                bs_snap_kind_name(_lineXKind[i])]];
+        if (_lineYOn[i])
+            [parts addObject:[NSString stringWithFormat:
+                @"%s=%.0f(%s)", yNames[i], _lineY[i],
+                bs_snap_kind_name(_lineYKind[i])]];
+    }
+    bs_shim_log([NSString stringWithFormat:
+        @"snap applied rect=%.0f,%.0f %.0fx%.0f edges=%@",
+        self.selection.x, self.selection.y, self.selection.w,
+        self.selection.h, [parts componentsJoinedByString:@","]]);
 }
 
 - (void)layoutToolbar {
@@ -577,6 +826,43 @@ static double g_overlay_scale = 1;
             ly = r.origin.y + r.size.height - size.height - 6;
         [label drawAtPoint:NSMakePoint(r.origin.x + 2, ly) withAttributes:attrs];
     }
+    /* 吸附参考线：实色细线贯穿浮层（品红，与选区蓝边区分） */
+    [[NSColor colorWithSRGBRed:1 green:0.15 blue:0.55 alpha:1] setStroke];
+    for (int i = 0; i < 2; i++) {
+        if (_lineXOn[i]) {
+            NSBezierPath *p = [NSBezierPath bezierPath];
+            p.lineWidth = 1;
+            [p moveToPoint:NSMakePoint(_lineX[i], 0)];
+            [p lineToPoint:NSMakePoint(_lineX[i],
+                                       self.bounds.size.height)];
+            [p stroke];
+        }
+        if (_lineYOn[i]) {
+            CGFloat vy = self.bounds.size.height - _lineY[i];
+            NSBezierPath *p = [NSBezierPath bezierPath];
+            p.lineWidth = 1;
+            [p moveToPoint:NSMakePoint(0, vy)];
+            [p lineToPoint:NSMakePoint(self.bounds.size.width, vy)];
+            [p stroke];
+        }
+    }
+    /* 贴边提示（实色小条，左上角） */
+    NSString *hint = BS_L(@"拖拽贴边吸附 · 按住 Option 临时禁用",
+                          @"Edges snap while dragging · Hold Option to disable");
+    NSDictionary *hintAttrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:12],
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+    };
+    NSSize hintSize = [hint sizeWithAttributes:hintAttrs];
+    NSRect pill = NSMakeRect(12, self.bounds.size.height - hintSize.height - 24,
+                             hintSize.width + 20, hintSize.height + 12);
+    NSBezierPath *pillPath = [NSBezierPath bezierPathWithRoundedRect:pill
+                                                             xRadius:6
+                                                             yRadius:6];
+    [[NSColor colorWithWhite:0 alpha:1.0] setFill];
+    [pillPath fill];
+    [hint drawAtPoint:NSMakePoint(pill.origin.x + 10, pill.origin.y + 6)
+       withAttributes:hintAttrs];
 }
 
 /* 悬停窗口:CGWindowList 前到后,取含鼠标的第一个普通窗口( bounds 无需 TCC) */
@@ -628,6 +914,7 @@ static double g_overlay_scale = 1;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     _dragStartView = p;
     _dragMoved = NO;
+    [self clearSnapLines];
     if (self.hasSelection) {
         int hit = bs_hit_handle(self.selection, [self toDisplayPoint:p], 8);
         if (hit != BS_HANDLE_NONE) {
@@ -638,6 +925,25 @@ static double g_overlay_scale = 1;
     }
     _dragHandle = -2; /* 新建 */
     _dragStartSel = (BSRect){0, 0, 0, 0};
+    /* 起点先吸附（Option 按住禁用）：从窗口边开始拖，选区边贴边。 */
+    BSPoint start = [self toDisplayPoint:p];
+    _startSnapXOn = _startSnapYOn = NO;
+    if (!(event.modifierFlags & NSEventModifierFlagOption)) {
+        double snapped; int kind;
+        if ([self snapValueX:start.x out:&snapped kind:&kind
+                     exclude:0 hasExclude:NO]) {
+            start.x = snapped;
+            _startSnapXOn = YES;
+            _startSnapXKind = kind;
+        }
+        if ([self snapValueY:start.y out:&snapped kind:&kind
+                     exclude:0 hasExclude:NO]) {
+            start.y = snapped;
+            _startSnapYOn = YES;
+            _startSnapYKind = kind;
+        }
+    }
+    _dragStartDisplay = start;
 }
 
 - (void)mouseDragged:(NSEvent *)event {
@@ -645,17 +951,131 @@ static double g_overlay_scale = 1;
     double dx = p.x - _dragStartView.x;
     double dy_view = p.y - _dragStartView.y;
     if (fabs(dx) + fabs(dy_view) > 3) _dragMoved = YES;
-    /* 视图 y 向上,显示器 y 向下 */
+    /* 视图 y 向上,显示器 y 向下。Option 按住临时禁用吸附。 */
+    BOOL snapOff =
+        (event.modifierFlags & NSEventModifierFlagOption) != 0;
     if (_dragHandle == -2) {
-        BSPoint a = [self toDisplayPoint:_dragStartView];
+        BSPoint a = _dragStartDisplay;
         BSPoint b = [self toDisplayPoint:p];
+        [self clearSnapLines];
+        if (!snapOff) {
+            double snapped; int kind;
+            if (_startSnapXOn) {
+                _lineX[0] = a.x; _lineXKind[0] = _startSnapXKind;
+                _lineXOn[0] = YES;
+            }
+            if (_startSnapYOn) {
+                _lineY[0] = a.y; _lineYKind[0] = _startSnapYKind;
+                _lineYOn[0] = YES;
+            }
+            if ([self snapValueX:b.x out:&snapped kind:&kind
+                         exclude:a.x hasExclude:_startSnapXOn]) {
+                b.x = snapped;
+                _lineX[1] = snapped; _lineXKind[1] = kind;
+                _lineXOn[1] = YES;
+            }
+            if ([self snapValueY:b.y out:&snapped kind:&kind
+                         exclude:a.y hasExclude:_startSnapYOn]) {
+                b.y = snapped;
+                _lineY[1] = snapped; _lineYKind[1] = kind;
+                _lineYOn[1] = YES;
+            }
+        }
         self.selection = bs_rect_clamp(
             bs_rect_normalize(a.x, a.y, b.x, b.y), [self displayBounds], 1);
         self.hasSelection = bs_rect_is_valid(self.selection);
     } else if (_dragHandle >= 0) {
-        self.selection = bs_rect_resize(_dragStartSel, _dragHandle,
-                                        dx, -dy_view,
-                                        [self displayBounds], 4);
+        BSRect proposed = bs_rect_resize(_dragStartSel, _dragHandle,
+                                         dx, -dy_view,
+                                         [self displayBounds], 4);
+        [self clearSnapLines];
+        if (!snapOff) {
+            double snapped; int kind;
+            if (_dragHandle == BS_HANDLE_MOVE) {
+                /* 移动：左右边任一吸附取调整量最小者，上下同理 */
+                double bestAdj = BS_SNAP_THRESHOLD + 1;
+                double bestLine = 0; int bestKind = 0; BOOL found = NO;
+                double edges[2] = {proposed.x, proposed.x + proposed.w};
+                for (int i = 0; i < 2; i++) {
+                    if ([self snapValueX:edges[i] out:&snapped kind:&kind
+                                 exclude:0 hasExclude:NO] &&
+                        fabs(snapped - edges[i]) < fabs(bestAdj)) {
+                        bestAdj = snapped - edges[i];
+                        bestLine = snapped; bestKind = kind; found = YES;
+                    }
+                }
+                if (found) {
+                    proposed.x += bestAdj;
+                    _lineX[0] = bestLine; _lineXKind[0] = bestKind;
+                    _lineXOn[0] = YES;
+                }
+                bestAdj = BS_SNAP_THRESHOLD + 1; found = NO;
+                double yEdges[2] = {proposed.y, proposed.y + proposed.h};
+                for (int i = 0; i < 2; i++) {
+                    if ([self snapValueY:yEdges[i] out:&snapped kind:&kind
+                                 exclude:0 hasExclude:NO] &&
+                        fabs(snapped - yEdges[i]) < fabs(bestAdj)) {
+                        bestAdj = snapped - yEdges[i];
+                        bestLine = snapped; bestKind = kind; found = YES;
+                    }
+                }
+                if (found) {
+                    proposed.y += bestAdj;
+                    _lineY[0] = bestLine; _lineYKind[0] = bestKind;
+                    _lineYOn[0] = YES;
+                }
+                proposed = bs_rect_clamp(proposed, [self displayBounds], 1);
+            } else {
+                /* 手柄：只吸动边，对边固定且不作吸附目标 */
+                BOOL moveLeft = _dragHandle == BS_HANDLE_NW ||
+                                _dragHandle == BS_HANDLE_W ||
+                                _dragHandle == BS_HANDLE_SW;
+                BOOL moveRight = _dragHandle == BS_HANDLE_NE ||
+                                 _dragHandle == BS_HANDLE_E ||
+                                 _dragHandle == BS_HANDLE_SE;
+                BOOL moveTop = _dragHandle == BS_HANDLE_NW ||
+                               _dragHandle == BS_HANDLE_N ||
+                               _dragHandle == BS_HANDLE_NE;
+                BOOL moveBottom = _dragHandle == BS_HANDLE_SW ||
+                                  _dragHandle == BS_HANDLE_S ||
+                                  _dragHandle == BS_HANDLE_SE;
+                double right = proposed.x + proposed.w;
+                double bottom = proposed.y + proposed.h;
+                if (moveLeft &&
+                    [self snapValueX:proposed.x out:&snapped kind:&kind
+                             exclude:right hasExclude:YES] &&
+                    right - snapped >= 4) {
+                    proposed.w = right - snapped;
+                    proposed.x = snapped;
+                    _lineX[0] = snapped; _lineXKind[0] = kind;
+                    _lineXOn[0] = YES;
+                } else if (moveRight &&
+                    [self snapValueX:right out:&snapped kind:&kind
+                             exclude:proposed.x hasExclude:YES] &&
+                    snapped - proposed.x >= 4) {
+                    proposed.w = snapped - proposed.x;
+                    _lineX[1] = snapped; _lineXKind[1] = kind;
+                    _lineXOn[1] = YES;
+                }
+                if (moveTop &&
+                    [self snapValueY:proposed.y out:&snapped kind:&kind
+                             exclude:bottom hasExclude:YES] &&
+                    bottom - snapped >= 4) {
+                    proposed.h = bottom - snapped;
+                    proposed.y = snapped;
+                    _lineY[0] = snapped; _lineYKind[0] = kind;
+                    _lineYOn[0] = YES;
+                } else if (moveBottom &&
+                    [self snapValueY:bottom out:&snapped kind:&kind
+                             exclude:proposed.y hasExclude:YES] &&
+                    snapped - proposed.y >= 4) {
+                    proposed.h = snapped - proposed.y;
+                    _lineY[1] = snapped; _lineYKind[1] = kind;
+                    _lineYOn[1] = YES;
+                }
+            }
+        }
+        self.selection = proposed;
     }
     [self layoutToolbar];
     [self setNeedsDisplay:YES];
@@ -670,6 +1090,7 @@ static double g_overlay_scale = 1;
                (self.selection.w < 4 || self.selection.h < 4)) {
         self.hasSelection = NO; /* 太小视为误点 */
     }
+    if (_dragMoved && self.hasSelection) [self logSnapApplied];
     _dragHandle = -1;
     [self.window makeFirstResponder:self]; /* 回车直达浮层 */
     [self layoutToolbar];
@@ -728,6 +1149,7 @@ static double g_overlay_scale = 1;
                         event.keyCode == 124 ? step : 0;
             double dy = event.keyCode == 126 ? -step :
                         event.keyCode == 125 ? step : 0;
+            [self clearSnapLines]; /* 方向键精确移动，不吸附 */
             self.selection = bs_rect_nudge(self.selection, dx, dy,
                                            [self displayBounds]);
             [self layoutToolbar];
@@ -735,6 +1157,7 @@ static double g_overlay_scale = 1;
             return;
         }
         case 51: /* Delete 清除选区重选 */
+            [self clearSnapLines];
             self.hasSelection = NO;
             [self layoutToolbar];
             [self setNeedsDisplay:YES];
@@ -756,6 +1179,7 @@ void bs_overlay_close(void) {
         (long)g_overlay_panel.windowNumber,
         g_overlay_panel.isVisible, g_overlay_panel.isKeyWindow]);
     [g_overlay_panel orderOut:nil];
+    bs_transient_unmark(g_overlay_panel);
     g_overlay_panel = nil;
     g_overlay_view = nil;
     g_overlay_cb = NULL;
@@ -816,6 +1240,8 @@ bool bs_overlay_show(BSOverlayCallback cb, void *ctx) {
     panel.contentView = view;
     g_overlay_panel = panel;
     g_overlay_view = view;
+    bs_transient_mark(panel, @"overlay"); /* 临时窗：抓屏排除 */
+    [view collectSnapTargetsForScreen:screen]; /* 贴边吸附目标边 */
     [NSApp activateIgnoringOtherApps:YES]; /* 合作式激活,成败不依赖它 */
     [panel orderFrontRegardless];
     [panel makeKeyAndOrderFront:nil];
@@ -887,6 +1313,7 @@ static void bs_settings_log(NSString *msg) {
 @interface BSHotkeySettingsController : NSObject
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSView *docView;
+@property (nonatomic, strong) NSScrollView *scrollView;
 @property (nonatomic, strong) NSButton *urlToggle;
 @property (nonatomic, strong) NSButton *autostartToggle;
 @property (nonatomic, strong) NSTextField *autostartStatus;
@@ -1200,6 +1627,52 @@ static BSOpaqueButton *bs_settings_choice(NSString *title, CGFloat x,
     return b;
 }
 
+/* 集成层授权状态（与面板/权限窗同口径：CGPreflight + AXIsProcessTrusted）。 */
+extern int bs_app_permission_status(void);
+
+/* 设置窗滚到顶部并记 frame 日志。
+   根因（2026-12-30 用户报真窗空白、离屏证据正常）：旧代码
+   scrollToPoint:(0, docH) 把 clip 原点推到文档顶边之外整整一个
+   视口高（正确值是 docH - clipHeight），真窗初开视口落在文档
+   上方空白区；证据渲染直渲 docView 绕过 scroll，故证据正常。
+   这里钉死 scroll/doc frame 后按 clip 高度滚顶，并记日志核对。 */
+static void bs_settings_scroll_top(BSHotkeySettingsController *c,
+                                   const char *when) {
+    NSScrollView *scroll = c.scrollView;
+    if (!scroll || !c.window) return;
+    NSRect contentRect =
+        [c.window contentRectForFrameRect:c.window.frame];
+    scroll.frame = NSMakeRect(0, 0, contentRect.size.width,
+                              contentRect.size.height);
+    NSView *doc = scroll.documentView;
+    if (doc) doc.frame = NSMakeRect(0, 0, 560, 1140);
+    [scroll layoutSubtreeIfNeeded];
+    CGFloat clipH = scroll.contentView.bounds.size.height;
+    CGFloat topY = MAX(0, 1140 - clipH);
+    [scroll.contentView scrollToPoint:NSMakePoint(0, topY)];
+    [scroll reflectScrolledClipView:scroll.contentView];
+    int tcc = bs_app_permission_status();
+    bs_settings_log([NSString stringWithFormat:
+        @"settings shown when=%s window_frame=%.0f,%.0f %.0fx%.0f "
+        @"content=%.0fx%.0f scroll_frame=%.0f,%.0f %.0fx%.0f "
+        @"document_frame=%.0f,%.0f %.0fx%.0f clip_bounds=%.0f,%.0f %.0fx%.0f "
+        @"auth screen=%d ax=%d",
+        when,
+        c.window.frame.origin.x, c.window.frame.origin.y,
+        c.window.frame.size.width, c.window.frame.size.height,
+        c.window.contentView.bounds.size.width,
+        c.window.contentView.bounds.size.height,
+        scroll.frame.origin.x, scroll.frame.origin.y,
+        scroll.frame.size.width, scroll.frame.size.height,
+        doc.frame.origin.x, doc.frame.origin.y,
+        doc.frame.size.width, doc.frame.size.height,
+        scroll.contentView.bounds.origin.x,
+        scroll.contentView.bounds.origin.y,
+        scroll.contentView.bounds.size.width,
+        scroll.contentView.bounds.size.height,
+        (tcc & 1) != 0, (tcc & 2) != 0]);
+}
+
 void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
                              void *hotkey_ctx,
                              BSHotkeyChangeCallback on_change,
@@ -1217,6 +1690,7 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
             [NSApp activateIgnoringOtherApps:YES];
             [c.window makeKeyAndOrderFront:nil];
         }
+        bs_settings_scroll_top(c, "reopen");
         return;
     }
     CGFloat width = 560, docH = 1140;
@@ -1228,16 +1702,22 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
                       defer:NO];
     window.title = BS_L(@"BloodSnap 设置", @"BloodSnap Settings");
     window.releasedWhenClosed = NO;
+    /* 固定尺寸：内容按 560 宽排版，防真窗被 resize 后内容挤出/留白。 */
+    window.minSize = window.frame.size;
+    window.maxSize = window.frame.size;
     NSScrollView *scroll = [[NSScrollView alloc]
         initWithFrame:NSMakeRect(0, 0, width, 760)];
     scroll.hasVerticalScroller = YES;
+    scroll.hasHorizontalScroller = NO;
     scroll.autohidesScrollers = YES;
     scroll.drawsBackground = NO;
+    scroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     NSView *content = [[NSView alloc]
         initWithFrame:NSMakeRect(0, 0, width, docH)];
     scroll.documentView = content;
     window.contentView = scroll;
     c.docView = content;
+    c.scrollView = scroll;
 
     CGFloat y = docH - 44; /* 自上而下排版游标（行顶） */
     NSTextField *title = [NSTextField
@@ -1439,7 +1919,7 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
     y -= 52;
     bs_settings_label(BS_L(@"关于", @"About"), 20, y + 4, 170, content);
     NSTextField *about = bs_settings_label(
-        BS_L(@"BloodSnap 0.3.0 小截图工具", @"BloodSnap 0.3.0 screenshot tool"),
+        BS_L(@"BloodSnap 0.3.1 小截图工具", @"BloodSnap 0.3.1 screenshot tool"),
         198, y + 4, width - 218, content);
     about.font = [NSFont systemFontOfSize:13];
     y -= 36;
@@ -1453,13 +1933,13 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
     c.window = window;
     [c refreshAll];
     [window center];
-    /* 打开时滚到顶部（文档视图原点在左下） */
-    [scroll.contentView scrollToPoint:NSMakePoint(0, docH)];
-    [scroll reflectScrolledClipView:scroll.contentView];
     if (!g_settings_evidence_mode) {
         [NSApp activateIgnoringOtherApps:YES];
         [window makeKeyAndOrderFront:nil];
     }
+    /* 打开时滚到顶部（非 flipped 文档：clip 原点 = docH - clipH，
+       不是 docH，旧值把视口推到文档外导致真窗空白）。 */
+    bs_settings_scroll_top(c, "build");
 }
 
 /* 集成自验：离屏渲染快捷键设置窗内容为 PNG，不激活不置前。
@@ -1534,6 +2014,7 @@ bool bs_overlay_render_evidence(const char *path, bool dark) {
         dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
     overlay.selection = (BSRect){120, 70, 520, 240};
     overlay.hasSelection = YES;
+    [overlay showEvidenceSnapLines]; /* 吸附参考线证据 */
     [backdrop addSubview:overlay];
     [overlay layoutToolbar];
     [backdrop layoutSubtreeIfNeeded];
