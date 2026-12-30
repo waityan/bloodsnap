@@ -93,7 +93,7 @@ log in `~/Library/Logs/BloodSnap.log`, saves default to
 # BloodSnap（中文）
 
 用 [Blood](https://blood.dev) 写的 macOS 小截图工具，AppKit /
-ScreenCaptureKit / Vision 走薄 ObjC shim。整个 `.app` 约 **0.65 MB**，
+ScreenCaptureKit / Vision 走薄 ObjC shim。整个 `.app` 约 **0.72 MB**，
 菜单栏常驻、无 Dock 图标、单实例。
 
 界面语言跟随系统：中文系统显示中文，其他一律英文；
@@ -116,6 +116,11 @@ ScreenCaptureKit / Vision 走薄 ObjC shim。整个 `.app` 约 **0.65 MB**，
 - **标注**：矩形/椭圆（描边或填充）、箭头、画笔、马赛克、
   文字（双击编辑、拖动移位、Delete 删除）、序号、高亮；
   颜色、线宽、撤销/重做。
+- **Esc 退出当前操作**：框选浮层（含 OCR）、滚动跟拍、标注窗（文字
+  编辑中一次 Esc 直接退出）、权限提示窗、设置窗（改键录制中先取消
+  录制）、操作面板、最上层贴图。目标 app 前台时也有效（全局按键
+  状态轮询，不需辅助功能授权）；一次只退最上层一个状态，按住不
+  连环关。
 - **自定义快捷键**：五动作全可改，冲突检测不静默覆盖。
 - **设置**：开机自启、保存目录、PNG/JPG、截图后默认动作、标注默认、
   可选 `bloodsnap://` URL 触发（默认关）。
