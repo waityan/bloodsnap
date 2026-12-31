@@ -1265,7 +1265,7 @@ static void bs_build_panel(void) {
     name.font = [NSFont boldSystemFontOfSize:17];
     name.frame = NSMakeRect(pad + 46, headerY + 20, 150, 22);
     [content addSubview:name];
-    NSTextField *ver = [NSTextField labelWithString:@"0.3.8"];
+    NSTextField *ver = [NSTextField labelWithString:@"0.3.9"];
     ver.font = [NSFont systemFontOfSize:12];
     ver.textColor = [NSColor secondaryLabelColor];
     ver.frame = NSMakeRect(pad + 46, headerY + 2, 150, 16);
@@ -1385,7 +1385,7 @@ int bs_app_init(void) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         bs_log_ns([NSString stringWithFormat:
-            @"BloodSnap 0.3.8 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
+            @"BloodSnap 0.3.9 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
         bs_log_ns([NSString stringWithFormat:@"launch args=%@ pid=%d",
             [[NSProcessInfo processInfo].arguments
                 componentsJoinedByString:@" "],
@@ -1481,8 +1481,9 @@ int bs_app_hotkey_status(int action) {
 int bs_app_config_path(char *buf, size_t buf_len) {
     return bs_default_config_path(buf, buf_len);
 }
-bool bs_app_show_overlay(void) {
-    bool ok = bs_overlay_show(bs_on_overlay, NULL);
+bool bs_app_show_overlay(int32_t mode) {
+    bs_log_ns([NSString stringWithFormat:@"overlay show mode=%d", mode]);
+    bool ok = bs_overlay_show(bs_on_overlay, NULL, mode);
     if (!ok)
         bs_log_ns(@"dispatch rejected action=overlay "
                   @"reason=overlay_not_visible_after_show");
@@ -2177,7 +2178,7 @@ static BSAnnotateController *g_annotate = nil;
     double iw = w / _scale, ih = h / _scale;
     double fit = MIN(1.0, MIN(1100 / iw, 700 / ih));
     CGFloat cw = MAX(iw * fit, bs_lang_is_zh() ? 880 : 1060), ch = ih * fit; /* 工具条描边/填充+英文文案留位 */
-    CGFloat toolbarH = 78;
+    CGFloat toolbarH = 96; /* 上行图标+文字 h42（2026-12-31 加图标） */
     NSRect frame = NSMakeRect(0, 0, cw, ch + toolbarH);
     _window = [[BSAppEscWindow alloc] initWithContentRect:frame
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -2206,9 +2207,28 @@ static BSAnnotateController *g_annotate = nil;
 - (NSButton *)barButton:(NSString *)title x:(CGFloat)x y:(CGFloat)y
                       w:(CGFloat)w action:(SEL)sel tag:(NSInteger)tag
                    parent:(NSView *)parent {
+    return [self barButton:title icon:nil x:x y:y w:w h:26
+                    action:sel tag:tag parent:parent];
+}
+/* 图标版（2026-12-31 用户「标注的，加图标」）：SF Symbols 单色模板图，
+   BSOpaqueButton 按文字色染色（选中蓝底白图标、深浅色自动适配），
+   实色底规矩不变。h>=40 图标上+文字下，h26 图标左+文字右。
+   tooltip=标题，图标认错时悬停可核。 */
+- (NSButton *)barButton:(NSString *)title icon:(NSString *)icon
+                      x:(CGFloat)x y:(CGFloat)y w:(CGFloat)w h:(CGFloat)h
+                 action:(SEL)sel tag:(NSInteger)tag
+                 parent:(NSView *)parent {
     BSOpaqueButton *b = [BSOpaqueButton
-        buttonWithFrame:NSMakeRect(x, y, w, 26)
+        buttonWithFrame:NSMakeRect(x, y, w, h)
                   title:title target:self action:sel];
+    if (icon) {
+        NSImage *img = [NSImage imageWithSystemSymbolName:icon
+                             accessibilityDescription:title];
+        if (img) { img.template = YES; b.image = img; }
+        else bs_log_ns([NSString stringWithFormat:
+            @"annotate icon missing symbol=%@", icon]);
+    }
+    b.toolTip = title;
     b.tag = tag;
     b.font = [NSFont systemFontOfSize:12];
     b.refusesFirstResponder = YES; /* 编辑文字时点工具条不失焦提交 */
@@ -2222,13 +2242,18 @@ static BSAnnotateController *g_annotate = nil;
         BS_L(@"箭头", @"Arrow"), BS_L(@"画笔", @"Pen"),
         BS_L(@"马赛克", @"Mosaic"), BS_L(@"文字", @"Text"),
         BS_L(@"序号", @"Number"), BS_L(@"高亮", @"Highlight")];
-    CGFloat toolW = bs_lang_is_zh() ? 52 : 72;
+    NSArray<NSString *> *toolIcons = @[
+        @"rectangle", @"oval", @"arrow.up.right", @"pencil",
+        @"checkerboard.rectangle", @"textformat", @"1.circle",
+        @"highlighter"];
+    CGFloat toolW = bs_lang_is_zh() ? 52 : 68;
     const int toolTags[ANN_TOOL_COUNT] = {ANN_RECT, ANN_ELLIPSE, ANN_ARROW,
         ANN_PEN, ANN_MOSAIC, ANN_TEXT, ANN_NUMBER, ANN_HIGHLIGHT};
     _toolButtons = [NSMutableArray array];
     CGFloat x = 8;
     for (int i = 0; i < ANN_TOOL_COUNT; i++) {
-        NSButton *b = [self barButton:tools[i] x:x y:44 w:toolW
+        NSButton *b = [self barButton:tools[i] icon:toolIcons[i]
+                                    x:x y:48 w:toolW h:42
                                action:@selector(pickTool:) tag:toolTags[i]
                                parent:bar];
         b.buttonType = NSButtonTypePushOnPushOff;
@@ -2240,10 +2265,12 @@ static BSAnnotateController *g_annotate = nil;
     _fillButtons = [NSMutableArray array];
     NSArray<NSString *> *fillNames = @[BS_L(@"描边", @"Stroke"),
                                        BS_L(@"填充", @"Fill")];
+    NSArray<NSString *> *fillIcons = @[@"square.dashed", @"square.fill"];
     CGFloat fillW = bs_lang_is_zh() ? 48 : 58;
     x += 6;
     for (int i = 0; i < 2; i++) {
-        NSButton *b = [self barButton:fillNames[i] x:x y:44 w:fillW
+        NSButton *b = [self barButton:fillNames[i] icon:fillIcons[i]
+                                    x:x y:48 w:fillW h:42
                                action:@selector(pickFill:) tag:i parent:bar];
         b.buttonType = NSButtonTypePushOnPushOff;
         if ((i == 1) == _filled) b.state = NSControlStateValueOn;
@@ -2297,15 +2324,21 @@ static BSAnnotateController *g_annotate = nil;
         x += 38;
     }
     x = colorX + ANN_PALETTE_COUNT * 24 + 10;
-    _undoBtn = [self barButton:BS_L(@"撤销", @"Undo") x:x y:10 w:52
+    CGFloat undoW = bs_lang_is_zh() ? 64 : 78; /* EN Undo/Redo+图标防折行 */
+    _undoBtn = [self barButton:BS_L(@"撤销", @"Undo")
+                          icon:@"arrow.uturn.backward"
+                             x:x y:10 w:undoW h:26
                         action:@selector(doUndo:) tag:0 parent:bar];
-    x += 56;
-    _redoBtn = [self barButton:BS_L(@"重做", @"Redo") x:x y:10 w:52
+    x += undoW + 4;
+    _redoBtn = [self barButton:BS_L(@"重做", @"Redo")
+                          icon:@"arrow.uturn.forward"
+                             x:x y:10 w:undoW h:26
                         action:@selector(doRedo:) tag:0 parent:bar];
-    x += 60;
+    x += undoW + 8;
     /* 自动脱敏（借鉴批B）: OCR 扫底图敏感串, 整批加马赛克 */
     _redactBtn = [self barButton:BS_L(@"自动脱敏", @"Auto Redact")
-        x:x y:10 w:(bs_lang_is_zh() ? 76 : 104)
+        icon:@"eye.slash"
+        x:x y:10 w:(bs_lang_is_zh() ? 92 : 124) h:26
         action:@selector(doAutoRedact:) tag:0 parent:bar];
     _redactBtn.toolTip = BS_L(
         @"本地 OCR 扫描邮箱/卡号/IP/API key/手机号/身份证并打马赛克，不外发",
@@ -2314,13 +2347,17 @@ static BSAnnotateController *g_annotate = nil;
     NSArray<NSString *> *exits = @[BS_L(@"取消", @"Cancel"),
         BS_L(@"贴图", @"Pin"), BS_L(@"保存", @"Save"),
         BS_L(@"完成复制", @"Done: Copy")];
+    NSArray<NSString *> *exitIcons = @[@"xmark", @"pin",
+        @"square.and.arrow.down", @"doc.on.doc"];
     CGFloat ex = cw - 8;
     for (NSInteger i = 3; i >= 0; i--) {
-        CGFloat bw = (i == 3) ? (bs_lang_is_zh() ? 76 : 96) : 56;
+        CGFloat bw = (i == 3) ? (bs_lang_is_zh() ? 84 : 104)
+                              : (bs_lang_is_zh() ? 60 : 68);
         ex -= bw;
         /* tag=exitMode: 取消3 贴图2 保存1 完成复制0（按钮反序后
            勿用数组下标当 tag，否则完成复制会走取消） */
-        NSButton *b = [self barButton:exits[i] x:ex y:44 w:bw
+        NSButton *b = [self barButton:exits[i] icon:exitIcons[i]
+                                    x:ex y:48 w:bw h:42
                                action:@selector(exitClicked:) tag:3 - i
                                parent:bar];
         b.autoresizingMask = NSViewMinXMargin;

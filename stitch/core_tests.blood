@@ -475,3 +475,159 @@ test "static hover and animation do not append" {
     let done = move stitcher.finish()
     assert done.height == 320
 }
+
+// ---- Horizontal drift (2026-12-31): wide frames, content sampled at
+// page x = screen x + dx (dx>0: page scrolled right, content moved
+// left). Bars are unshifted chrome. w=256 h=160 top=16 bottom=12.
+priv fn test_frame_wide(offset: u64, dx: i64) -> Vec<u8> {
+    let w: u64 = 256
+    let top: u64 = 16
+    let ch: u64 = 132
+    let h: u64 = 160
+    let out = std.bytes.Bytes.new()
+    for r in 0..h {
+        for x in 0..w {
+            if r < top {
+                out.push_bytes([30, 30, 90, 255])
+            } else if r >= top + ch {
+                out.push_bytes([30, 90, 30, 255])
+            } else {
+                let y = offset + (r - top)
+                let line = y / 16
+                let ly = y % 16
+                let px = x.to_i64() + dx
+                let ink = false
+                if px >= 0 && px < 640 {
+                    let cell = px.to_u64() / 4
+                    let hcell = hash64(line * 1000003 + cell * 40503) % 100
+                    let body = ly >= 4 && ly <= 13
+                    let edge = ly == 4 || ly == 13
+                    ink = body && hcell < if edge { 35 } else { 60 }
+                }
+                if ink {
+                    out.push_bytes([50, 50, 60, 255])
+                } else {
+                    out.push_bytes([245, 245, 245, 255])
+                }
+            }
+        }
+    }
+    out.into_vec()
+}
+
+// Stitched content row `row` (page y = row - 16) must match the
+// unshifted reference frame at that offset for x in [64, 192):
+// proves the appended strip was shifted back into the x frame.
+priv fn assert_row_aligned(pixels: Vec<u8>, row: u64, page_y: u64) {
+    let ref_frame = test_frame_wide(page_y, 0)
+    for x in 64..192 {
+        let at = (row * 256 + x) * 4
+        let rt = (16 * 256 + x) * 4
+        assert pixels[at] == ref_frame[rt]
+        assert pixels[at + 1] == ref_frame[rt + 1]
+    }
+}
+
+test "horizontal drift compensated dx 4..64" {
+    for dx in [4i64, 8, 20, 32, 50, 64] {
+        let stitcher = make_stitcher(256, 160, 0)
+        let a = stitcher.push(test_frame_wide(0, 0), -1)
+        let b = stitcher.push(test_frame_wide(40, 0), -1)
+        let c = stitcher.push(test_frame_wide(80, dx), -1)
+        assert a.ok && b.ok
+        assert (if c.ok { 0i64 } else { dx }) == 0
+        assert c.delta == 40
+        assert c.appended == 40
+        assert c.height == 240
+        // dx reported at 4px block granularity.
+        assert c.dx >= dx - 4 && c.dx <= dx + 4
+        assert c.x_offset == c.dx
+        let done = move stitcher.finish()
+        assert done.height == 240
+        if dx % 4 == 0 {
+            // Last appended row: page y = 80 + 131 = 211 at row 16+211.
+            assert_row_aligned(done.pixels, 16 + 211, 211)
+            assert_row_aligned(done.pixels, 16 + 180, 180)
+        }
+    }
+}
+
+test "horizontal drift negative and small dx" {
+    for dx in [-32i64, -20, -8, 1, 2, 3] {
+        let stitcher = make_stitcher(256, 160, 0)
+        let a = stitcher.push(test_frame_wide(0, 0), -1)
+        let b = stitcher.push(test_frame_wide(40, 0), -1)
+        let c = stitcher.push(test_frame_wide(80, dx), -1)
+        assert a.ok && b.ok
+        assert (if c.ok { 0i64 } else { dx }) == 0
+        assert c.delta == 40
+        assert c.appended == 40
+        assert c.height == 240
+        if dx <= -8 {
+            assert c.dx >= dx - 4 && c.dx <= dx + 4
+        }
+        let done = move stitcher.finish()
+        assert done.height == 240
+        if dx % 4 == 0 {
+            assert_row_aligned(done.pixels, 16 + 211, 211)
+        }
+    }
+}
+
+test "horizontal drift beyond range rejected, anchor kept" {
+    let stitcher = make_stitcher(256, 160, 0)
+    let a = stitcher.push(test_frame_wide(0, 0), -1)
+    let b = stitcher.push(test_frame_wide(40, 0), -1)
+    let bad = stitcher.push(test_frame_wide(80, 120), -1)
+    assert a.ok && b.ok
+    assert !bad.ok
+    assert bad.status == STATUS_ALIGN_FAILED
+    assert bad.height == 200
+    // Scroll back sideways + down: recovers from the kept anchor.
+    let c = stitcher.push(test_frame_wide(80, 0), -1)
+    assert c.ok
+    assert c.delta == 40
+    assert c.appended == 40
+    assert c.height == 240
+    let done = move stitcher.finish()
+    assert done.height == 240
+    assert_row_aligned(done.pixels, 16 + 211, 211)
+}
+
+test "pure horizontal shift re-anchors, then vertical appends" {
+    let stitcher = make_stitcher(256, 160, 0)
+    let a = stitcher.push(test_frame_wide(0, 0), -1)
+    let b = stitcher.push(test_frame_wide(40, 0), -1)
+    let c = stitcher.push(test_frame_wide(40, 24), -1)
+    assert a.ok && b.ok && c.ok
+    assert c.status == STATUS_UNCHANGED
+    assert c.dx == 24
+    assert c.x_offset == 24
+    assert c.appended == 0
+    let d = stitcher.push(test_frame_wide(80, 24), -1)
+    assert d.ok
+    assert d.delta == 40
+    assert d.appended == 40
+    assert d.dx == 0
+    assert d.x_offset == 24
+    let done = move stitcher.finish()
+    assert done.height == 240
+    assert_row_aligned(done.pixels, 16 + 211, 211)
+}
+
+test "cumulative drift and scroll back to zero" {
+    let stitcher = make_stitcher(256, 160, 0)
+    let a = stitcher.push(test_frame_wide(0, 0), -1)
+    let b = stitcher.push(test_frame_wide(40, 20), -1)
+    let c = stitcher.push(test_frame_wide(80, 40), -1)
+    let d = stitcher.push(test_frame_wide(120, 0), -1)
+    assert a.ok && b.ok && c.ok && d.ok
+    assert b.dx == 20 && b.x_offset == 20
+    assert c.dx == 20 && c.x_offset == 40
+    assert d.dx == -40 && d.x_offset == 0
+    assert d.height == 280
+    let done = move stitcher.finish()
+    assert done.height == 280
+    assert_row_aligned(done.pixels, 16 + 171, 171)
+    assert_row_aligned(done.pixels, 16 + 251, 251)
+}

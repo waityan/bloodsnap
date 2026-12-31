@@ -39,8 +39,9 @@ int bs_app_config_path(char *buf, size_t buf_len);
 int bs_app_wait_event(int32_t *a, double *x, double *y, double *w, double *h,
                       uint32_t *display_id, double *scale);
 
-/* 弹框选浮层（结果以 OVERLAY 事件回来）。已开返回 false。 */
-bool bs_app_show_overlay(void);
+/* 弹框选浮层（结果以 OVERLAY 事件回来）。mode: 0 普通 / 1 OCR 直达
+   （回车直接识别）/ 2 滚动截屏直达（回车进跟拍）。已开返回 false。 */
+bool bs_app_show_overlay(int32_t mode);
 /* 抓图（结果以 PNG_READY/PNG_ERROR 事件回来）。 */
 void bs_app_capture_rect(uint32_t display_id, double x, double y, double w,
                          double h, double scale);

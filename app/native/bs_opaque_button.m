@@ -175,16 +175,22 @@ static NSColor *BSRGB(int r, int g, int b) {
        高按钮图标在上、文字在下；矮按钮图标居中（无文字）或居左。 */
     CGFloat iconSide = 0;
     BOOL iconTop = NO;
+    CGFloat iconTopPad = 9; /* 图标距顶（面板大按钮）；标注工具条 h42 用 4 */
     if (self.image) {
-        iconTop = self.bounds.size.height >= 56 && t.length > 0;
-        iconSide = iconTop ? 24 : MIN(20, self.bounds.size.height - 12);
+        /* h>=40 图标在上文字在下（标注工具条 h42/面板 h72）；
+           矮按钮图标居左+文字（撤销/自动脱敏等 h26）。 */
+        iconTop = self.bounds.size.height >= 40 && t.length > 0;
+        iconSide = iconTop
+            ? (self.bounds.size.height >= 56 ? 24 : 17)
+            : MIN(20, self.bounds.size.height - 12);
+        if (iconTop && self.bounds.size.height < 56) iconTopPad = 4;
         NSImage *img = [self.image copy];
         img.template = YES;
         /* NSButton 坐标 flipped（y 向下）：图标在上 = y 小 */
         NSRect ir = iconTop
             ? NSMakeRect((self.bounds.size.width - iconSide) / 2,
-                         self.isFlipped ? 9
-                             : self.bounds.size.height - iconSide - 9,
+                         self.isFlipped ? iconTopPad
+                             : self.bounds.size.height - iconSide - iconTopPad,
                          iconSide, iconSide)
             : (t.length > 0
                 ? NSMakeRect(10, (self.bounds.size.height - iconSide) / 2,
@@ -246,10 +252,12 @@ static NSColor *BSRGB(int r, int g, int b) {
     NSSize sz = [t boundingRectWithSize:NSMakeSize(textRect.size.width, 1e4)
                                 options:NSStringDrawingUsesLineFragmentOrigin]
                     .size;
-    CGFloat availH = iconTop ? self.bounds.size.height - iconSide - 14
-                             : self.bounds.size.height;
+    CGFloat iconTextGap = iconTopPad + 5;
+    CGFloat availH = iconTop
+        ? self.bounds.size.height - iconSide - iconTextGap
+        : self.bounds.size.height;
     textRect.origin.y = (iconTop && self.isFlipped
-                             ? iconSide + 14 : 0)
+                             ? iconSide + iconTextGap : 0)
                         + (availH - sz.height) / 2.0;
     textRect.size.height = sz.height;
     [t drawInRect:textRect];

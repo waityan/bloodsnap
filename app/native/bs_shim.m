@@ -734,6 +734,13 @@ static double g_overlay_scale = 1;
 @property (nonatomic) BOOL hoverIsElement;   /* YES=AX 元素框 NO=整窗框 */
 @property (nonatomic, copy) NSString *hoverRole; /* AX role(元素级时) */
 @property (nonatomic, strong) NSMutableArray<NSButton *> *toolbar;
+@property (nonatomic) int overlayMode; /* BS_OVERLAY_MODE_*：回车/双击直达出口 */
+- (instancetype)initWithFrame:(NSRect)frame mode:(int)mode;
+/* 回车直达（Return/小键盘 Enter 共用）：OCR 模式直接 BS_OVERLAY_OCR
+   识别到剪贴板，不依赖默认动作设置；滚动模式进跟拍；普通走默认动作。
+   via 只进日志（keyEquivalent/keyDown/panel），防重复出口在
+   finishWithAction 已有 already_closed 守卫。 */
+- (void)enterFinishWithKeyCode:(unsigned short)keyCode via:(const char *)via;
 /* 贴边吸附:浮层打开时收集目标边(屏幕/可见区/窗口边) */
 - (void)collectSnapTargetsForScreen:(NSScreen *)screen;
 /* 离屏证据:在选区左/上边显示吸附参考线 */
@@ -800,8 +807,9 @@ enum { BS_SNAP_SCREEN = 0, BS_SNAP_VISIBLE = 1, BS_SNAP_WINDOW = 2 };
     return (BSRect){0, 0, self.bounds.size.width, self.bounds.size.height};
 }
 
-- (instancetype)initWithFrame:(NSRect)frame {
+- (instancetype)initWithFrame:(NSRect)frame mode:(int)mode {
     if ((self = [super initWithFrame:frame])) {
+        _overlayMode = mode;
         _dragHandle = -1;
         self.wantsLayer = YES;
         self.layer.backgroundColor = [NSColor clearColor].CGColor;
@@ -865,9 +873,12 @@ enum { BS_SNAP_SCREEN = 0, BS_SNAP_VISIBLE = 1, BS_SNAP_WINDOW = 2 };
         _sizeLabel.hidden = YES;
         [self addSubview:_sizeLabel];
         /* 贴边提示（实色小条，左上角） */
-        _hintLabel = [NSTextField labelWithString:BS_L(
-            @"拖拽贴边吸附 · 按住 Option 临时禁用",
-            @"Edges snap while dragging · Hold Option to disable")];
+        _hintLabel = [NSTextField labelWithString:
+            mode == BS_OVERLAY_MODE_OCR
+                ? BS_L(@"选好区域按回车识别到剪贴板 · Esc 取消",
+                       @"Select a region, press Return to OCR to clipboard · Esc cancels")
+                : BS_L(@"拖拽贴边吸附 · 按住 Option 临时禁用",
+                       @"Edges snap while dragging · Hold Option to disable")];
         _hintLabel.font = [NSFont systemFontOfSize:12];
         _hintLabel.textColor = [NSColor whiteColor];
         _hintLabel.drawsBackground = YES;
@@ -897,7 +908,12 @@ enum { BS_SNAP_SCREEN = 0, BS_SNAP_VISIBLE = 1, BS_SNAP_WINDOW = 2 };
             /* 工具条按钮不抢键盘焦点：选区确认后回车必须直达浮层
                keyDown=复制，不被按钮焦点吞掉或误触发其他按钮。 */
             btn.refusesFirstResponder = YES;
-            if (actions[i] == bs_default_overlay_action()) btn.bsPrimary = YES;
+            /* 主按钮=回车直达出口：OCR 模式亮 OCR、滚动模式亮滚动截屏、
+               普通模式亮默认动作设置，用户一眼知道回车会做什么。 */
+            int primary = mode == BS_OVERLAY_MODE_OCR ? BS_OVERLAY_OCR
+                        : mode == BS_OVERLAY_MODE_SCROLL ? BS_OVERLAY_LONG
+                        : bs_default_overlay_action();
+            if (actions[i] == primary) btn.bsPrimary = YES;
             btn.tag = actions[i];
             btn.hidden = YES;
             btn.wantsLayer = YES;
@@ -1392,16 +1408,23 @@ static BOOL bs_ax_element_at(pid_t pid, CGPoint cg_point, CGRect window,
 
 - (void)mouseDown:(NSEvent *)event {
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    /* 选中后双击选区内 = 完成复制（恒复制，不走默认动作设置；
-       用户原话「双击就可以完成复制」）。只认选区内部（MOVE 区），
+    /* 选中后双击选区内 = 直达完成：普通恒复制（不走默认动作设置；
+       用户原话「双击就可以完成复制」），OCR 模式直接识别、滚动模式
+       进跟拍，与回车同一出口。只认选区内部（MOVE 区），
        八手柄双击仍是微调拖拽；选区外双击仍是新建选区；
        工具条按钮是子视图，点击不进这里。第一击已按移动拖拽
        处理但未移动不改选区，第二击在此收口，不误伤拖动。 */
     if (event.clickCount >= 2 && self.hasSelection) {
         int hit = bs_hit_handle(self.selection, [self toDisplayPoint:p], 8);
         if (hit == BS_HANDLE_MOVE) {
-            bs_shim_log(@"overlay double_click finish action=copy");
-            [self finishWithAction:BS_OVERLAY_COPY];
+            int action = self.overlayMode == BS_OVERLAY_MODE_OCR
+                             ? BS_OVERLAY_OCR
+                         : self.overlayMode == BS_OVERLAY_MODE_SCROLL
+                             ? BS_OVERLAY_LONG : BS_OVERLAY_COPY;
+            bs_shim_log([NSString stringWithFormat:
+                @"overlay double_click finish mode=%d action=%d",
+                self.overlayMode, action]);
+            [self finishWithAction:action];
             return;
         }
     }
@@ -1635,13 +1658,29 @@ static BOOL bs_ax_element_at(pid_t pid, CGPoint cg_point, CGRect window,
     [self finishWithAction:(int)sender.tag];
 }
 
+- (void)enterFinishWithKeyCode:(unsigned short)keyCode via:(const char *)via {
+    if (!self.hasSelection) {
+        bs_shim_log([NSString stringWithFormat:
+            @"overlay enter ignored mode=%d keycode=%d via=%s "
+            @"reason=no_selection", self.overlayMode, keyCode, via]);
+        return;
+    }
+    int action = self.overlayMode == BS_OVERLAY_MODE_OCR ? BS_OVERLAY_OCR
+               : self.overlayMode == BS_OVERLAY_MODE_SCROLL ? BS_OVERLAY_LONG
+               : bs_default_overlay_action();
+    bs_shim_log([NSString stringWithFormat:
+        @"overlay enter finish mode=%d action=%d keycode=%d via=%s",
+        self.overlayMode, action, keyCode, via]);
+    [self finishWithAction:action];
+}
+
 /* 回车/Esc 在 key equivalent 阶段先于按钮拦截：即使焦点意外落到
-   工具条按钮上，回车也只做复制、不触发焦点按钮。 */
+   工具条按钮上，回车也只走直达出口、不触发焦点按钮。 */
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     if (event.type == NSEventTypeKeyDown) {
         if (event.keyCode == 36 || event.keyCode == 76) {
-            if (self.hasSelection)
-                [self finishWithAction:bs_default_overlay_action()];
+            [self enterFinishWithKeyCode:event.keyCode
+                                     via:"keyEquivalent"];
             return YES;
         }
         if (event.keyCode == 53) {
@@ -1660,8 +1699,8 @@ static BOOL bs_ax_element_at(pid_t pid, CGPoint cg_point, CGRect window,
         case 53: /* Esc */
             bs_esc_exit_topmost("key");
             return;
-        case 36: case 76: /* Return/小键盘 Enter = 复制 */
-            if (self.hasSelection) [self finishWithAction:bs_default_overlay_action()];
+        case 36: case 76: /* Return/小键盘 Enter = 直达出口（见 enterFinish） */
+            [self enterFinishWithKeyCode:event.keyCode via:"keyDown"];
             return;
         case 123: case 124: case 125: case 126: { /* 方向键微移 */
             if (!self.hasSelection) return;
@@ -1733,9 +1772,27 @@ static void bs_overlay_apply_frozen(void) {
 @implementation BSOverlayPanel
 - (BOOL)canBecomeKeyWindow { return YES; }
 - (BOOL)canBecomeMainWindow { return NO; }
+/* 焦点在工具条按钮/其他子视图时，view 的 performKeyEquivalent 可能
+   收不到；panel 层兜底拦截回车/Esc 转交浮层 view，保证任意焦点
+   回车都直达（OCR 模式=识别），不被按钮焦点吞掉或误触发。 */
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (event.type == NSEventTypeKeyDown &&
+        [self.contentView isKindOfClass:[BSOverlayView class]]) {
+        if (event.keyCode == 36 || event.keyCode == 76) {
+            [(BSOverlayView *)self.contentView
+                enterFinishWithKeyCode:event.keyCode via:"panel"];
+            return YES;
+        }
+        if (event.keyCode == 53) {
+            bs_esc_exit_topmost("key");
+            return YES;
+        }
+    }
+    return [super performKeyEquivalent:event];
+}
 @end
 
-bool bs_overlay_show(BSOverlayCallback cb, void *ctx) {
+bool bs_overlay_show(BSOverlayCallback cb, void *ctx, int mode) {
     bs_activity_touch();
     /* 已开时再触发=关闭重开新浮层,不静默吞掉。
        根因(2026-12-30 10:55 实证):旧版普通 NSPanel
@@ -1776,9 +1833,10 @@ bool bs_overlay_show(BSOverlayCallback cb, void *ctx) {
     panel.hidesOnDeactivate = NO; /* NSPanel 默认 YES 是隐形占用元凶 */
     panel.becomesKeyOnlyIfNeeded = NO;
     panel.releasedWhenClosed = NO;
-    BSOverlayView *view =
-        [[BSOverlayView alloc] initWithFrame:NSMakeRect(0, 0,
-            screen.frame.size.width, screen.frame.size.height)];
+    BSOverlayView *view = [[BSOverlayView alloc]
+        initWithFrame:NSMakeRect(0, 0, screen.frame.size.width,
+                                 screen.frame.size.height)
+                 mode:mode];
     panel.contentView = view;
     g_overlay_panel = panel;
     g_overlay_view = view;
@@ -1824,12 +1882,12 @@ bool bs_overlay_show(BSOverlayCallback cb, void *ctx) {
         [panel makeFirstResponder:view];
     }
     bs_shim_log([NSString stringWithFormat:
-        @"overlay shown windowNumber=%ld visible=%d key=%d appActive=%d "
-        @"frame=%.0f,%.0f %.0fx%.0f disp=%u scale=%.1f",
-        (long)panel.windowNumber, panel.isVisible, panel.isKeyWindow,
-        NSApp.isActive, panel.frame.origin.x, panel.frame.origin.y,
-        panel.frame.size.width, panel.frame.size.height,
-        g_overlay_display_id, g_overlay_scale]);
+        @"overlay shown mode=%d windowNumber=%ld visible=%d key=%d "
+        @"appActive=%d frame=%.0f,%.0f %.0fx%.0f disp=%u scale=%.1f",
+        mode, (long)panel.windowNumber, panel.isVisible,
+        panel.isKeyWindow, NSApp.isActive, panel.frame.origin.x,
+        panel.frame.origin.y, panel.frame.size.width,
+        panel.frame.size.height, g_overlay_display_id, g_overlay_scale]);
     bs_esc_state_changed(); /* 浮层状态：启动 Esc 全局轮询 */
     return panel.isVisible;
 }
@@ -2655,7 +2713,7 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
     y -= 52;
     bs_settings_label(BS_L(@"关于", @"About"), 20, y + 4, 170, content);
     NSTextField *about = bs_settings_label(
-        BS_L(@"BloodSnap 0.3.8 小截图工具", @"BloodSnap 0.3.8 screenshot tool"),
+        BS_L(@"BloodSnap 0.3.9 小截图工具", @"BloodSnap 0.3.9 screenshot tool"),
         198, y + 4, width - 218, content);
     about.font = [NSFont systemFontOfSize:13];
     y -= 36;
@@ -2748,7 +2806,8 @@ bool bs_overlay_render_evidence(const char *path, bool dark) {
     NSRect frame = NSMakeRect(0, 0, 760, 420);
     BSEvidenceBackdropView *backdrop =
         [[BSEvidenceBackdropView alloc] initWithFrame:frame];
-    BSOverlayView *overlay = [[BSOverlayView alloc] initWithFrame:frame];
+    BSOverlayView *overlay = [[BSOverlayView alloc] initWithFrame:frame
+                                                             mode:BS_OVERLAY_MODE_OCR];
     overlay.appearance = [NSAppearance appearanceNamed:
         dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
     overlay.selection = (BSRect){120, 70, 520, 240};
@@ -2763,6 +2822,17 @@ bool bs_overlay_render_evidence(const char *path, bool dark) {
         [backdrop bitmapImageRepForCachingDisplayInRect:backdrop.bounds];
     if (!rep) return false;
     [backdrop cacheDisplayInRect:backdrop.bounds toBitmapImageRep:rep];
+    if (!dark) {
+        /* 回车映射自检（离屏，不真关浮层）：OCR 模式 Return 应映射
+           action=4(BS_OVERLAY_OCR)、普通模式小键盘 Enter 映射默认
+           动作；finish 因非当前浮层被守卫忽略，日志三行可核。 */
+        [overlay enterFinishWithKeyCode:36 via:"selftest"];
+        BSOverlayView *normal = [[BSOverlayView alloc]
+            initWithFrame:frame mode:BS_OVERLAY_MODE_NORMAL];
+        normal.selection = (BSRect){120, 70, 520, 240};
+        normal.hasSelection = YES;
+        [normal enterFinishWithKeyCode:76 via:"selftest"];
+    }
     NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG
                                     properties:@{}];
     return png && [png writeToFile:[NSString stringWithUTF8String:path]

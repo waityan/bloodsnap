@@ -6,7 +6,7 @@ built as a deliberate field test: can Blood ship a real, daily-use desktop
 utility — small, native-feeling, iterated fast by an AI agent — today?
 
 **The headline number: the whole `.app` is about 0.8 MB** (820 KB
-installed at 0.3.8, the current version), menu-bar resident, no Dock
+installed at 0.3.9, the current version), menu-bar resident, no Dock
 icon, single instance.
 
 | Tool | Size | Scope |
@@ -31,7 +31,8 @@ else gets English. Force it with `BLOODSNAP_LANG=zh|en`.
   (blue highlight) with one click, magnetic edge snapping (Option
   disables). Toolbar: Cancel / Scroll / OCR / Annotate / Pin / Save / Copy.
   Enter = default action, double-click inside the selection = copy,
-  right-click or Esc = cancel.
+  right-click or Esc = cancel. In OCR mode Enter (or double-click)
+  recognizes straight to the clipboard.
 - **Fullscreen capture** to clipboard.
 - **Scroll capture (manual follow)** — select a region, click *Scroll*,
   scroll yourself; BloodSnap records frames and stitches them with
@@ -42,14 +43,19 @@ else gets English. Force it with `BLOODSNAP_LANG=zh|en`.
   plus the compressed PNG, not the whole tall image resident.
   *Done & Copy* / Enter / double-click finishes in one step; Save / Pin /
   Annotate are right on the follow toolbar. Optional auto-scroll button.
+  Sideways drift on horizontally scrollable pages is detected and
+  compensated (pixel-domain dx search, strips shifted back into
+  alignment); drift beyond 64px is rejected with the anchor kept and
+  a prompt to scroll back sideways.
 
 ![Scroll capture follow mode](docs/follow-toolbar-en.png)
 
 - **OCR** — on-device Apple Vision, Chinese + English, warm-up heartbeat,
-  result to clipboard with elapsed-time/character-count toast.
+  result to clipboard with elapsed-time/character-count toast. Select a
+  region and press Enter to recognize.
 - **Pin** — clipboard image as an always-on-top floating window; drag,
   wheel-zoom, Option+wheel opacity, double-click to copy back.
-- **Annotate** — rectangle / ellipse (stroke or fill), arrow, pen, mosaic,
+- **Annotate** — icon toolbar: rectangle / ellipse (stroke or fill), arrow, pen, mosaic,
   text (double-click to edit, drag to move, Delete to remove), numbered
   markers, highlighter; colors, line widths, undo/redo. **Auto Redact**
   OCRs the base image locally (Vision, in the isolated OCR subprocess)
@@ -238,7 +244,7 @@ ecosystem matures.
 
 用 [Blood](https://blood.dev) 写的 macOS 截图工具，AppKit /
 ScreenCaptureKit / Vision 走薄 ObjC shim。本仓库定位为 Blood 桌面工具
-实证案例：整个 `.app` 约 **0.8 MB**（0.3.8 现行版装完 820K），菜单栏
+实证案例：整个 `.app` 约 **0.8 MB**（0.3.9 现行版装完 852K），菜单栏
 常驻、无 Dock 图标、单实例，五件功能全齐——框选/全屏/滚动截屏、
 OCR 取字、贴图、标注、自定义快捷键与设置。对照：PixPin 约 150MB
 dmg、装完约 280MB（竞品口径）；我们旧的单功能 OCRSnap 876K 只做 OCR。
@@ -251,7 +257,8 @@ dmg、装完约 280MB（竞品口径）；我们旧的单功能 OCRSnap 876K 只
 - **框选截图**：压暗浮层拖拽选区、八手柄、方向键微移、悬停单击选
   UI 元素（辅助功能元素框，卡片/面板/按钮级，青绿高亮）或整窗
   （蓝色高亮）、自动贴边（Option 禁用）；工具条 取消/滚动截屏/OCR/标注/贴图/保存/
-  复制，回车=默认动作，选区内双击=复制，右键/Esc 取消。
+  复制，回车=默认动作，选区内双击=复制，右键/Esc 取消；
+  OCR 模式选好区域按回车（或双击）直接识别到剪贴板。
 - **全屏截图**到剪贴板。
 - **滚动截屏（手动跟拍）**：先选区域、点「滚动截屏」、自己滚动，
   工具记录帧并容差对齐拼图（快滚、回滚、重新对齐都处理）；
@@ -259,11 +266,14 @@ dmg、装完约 280MB（竞品口径）；我们旧的单功能 OCRSnap 876K 只
   流式 PNG 编码器分段写出，峰值内存约一段 RGBA+压缩 PNG，
   不整图常驻；
   「完成复制」/回车/双击一步到位，保存/贴图/标注就在跟拍工具条上；
-  自动滚动为可选按钮。
-- **OCR 取字**：本机 Apple Vision，中英识别，保温心跳，结果进剪贴板。
+  自动滚动为可选按钮。可横滚页面纵滚时的横向漂移会被检测并
+  自动对齐补偿（像素域 dx 搜索、条带反移回正）；横移超过 64px
+  则拒绝入拼、保留锚帧并提示横向滚回。
+- **OCR 取字**：本机 Apple Vision，中英识别，保温心跳，结果进剪贴板；
+  选好区域按回车直接识别。
 - **贴图**：剪贴板图片置顶浮窗，拖动、滚轮缩放、Option+滚轮透明度、
   双击复制回剪贴板。
-- **标注**：矩形/椭圆（描边或填充）、箭头、画笔、马赛克、
+- **标注**：图标工具条，矩形/椭圆（描边或填充）、箭头、画笔、马赛克、
   文字（双击编辑、拖动移位、Delete 删除）、序号、高亮；
   颜色、线宽、撤销/重做。**自动脱敏**：本地 Vision OCR（隔离
   子进程）扫底图，整批一次撤销地给敏感串打马赛克——邮箱、银行卡

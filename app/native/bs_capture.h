@@ -186,10 +186,19 @@ enum {
 };
 typedef void (*BSOverlayCallback)(int overlay_action, BSRect rect_points,
                                   uint32_t display_id, double scale, void *ctx);
+/* 浮层模式（触发来源）：回车/双击的直达出口由模式决定，不靠默认动作
+   设置兜底。OCR 直达回车=BS_OVERLAY_OCR 直接识别到剪贴板
+   （2026-12-31 用户「选择后 enter 就开始识别」）；滚动直达回车=
+   BS_OVERLAY_LONG 进跟拍；普通框选回车走默认动作设置。 */
+enum {
+    BS_OVERLAY_MODE_NORMAL = 0,
+    BS_OVERLAY_MODE_OCR = 1,
+    BS_OVERLAY_MODE_SCROLL = 2
+};
 /* 在鼠标所在显示器弹框选浮层:拖拽选区/拖边拖角微调/方向键微移(Shift=10点)/
    尺寸提示/悬停窗口高亮(单击选整窗)/Esc 取消/回车复制。
    必须在主线程调用;浮层关闭后回调。同一时刻只开一个,已开返回 false。 */
-bool bs_overlay_show(BSOverlayCallback cb, void *ctx);
+bool bs_overlay_show(BSOverlayCallback cb, void *ctx, int mode);
 bool bs_overlay_is_open(void);
 bool bs_overlay_has_selection(void); /* Esc 日志区分选区前/后 */
 void bs_overlay_close(void); /* 不回调 */
