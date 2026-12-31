@@ -116,6 +116,10 @@ static NSString *bsocr_pangu(NSString *line) {
                       [line substringWithRange:NSMakeRange(i - 1, 1)]].location
                       != NSNotFound))
                 need = YES;
+            if (bsocr_is_cjk(p) &&
+                (c == 0x2303 || c == 0x2325 ||
+                 c == 0x21E7 || c == 0x2318))
+                need = YES;
             if (bsocr_is_ascii_alnum(p) && bsocr_is_cjk(c) &&
                 !(p >= '0' && p <= '9' &&
                   [@"年月日时分秒" rangeOfString:
@@ -129,6 +133,105 @@ static NSString *bsocr_pangu(NSString *line) {
     return out;
 }
 
+
+/* 快捷键修饰键符号误读归一（2026-12-31 样本 ^gO 应为 ⌃⌘O）：
+   Vision 读 ⌃ 多成 ^、⌘ 多成 g/9、⇧ 多成 ↑、⌥ 多成 ⎇。
+   只在快捷键语境映射防误伤普通文本：修饰符串（至少一个强符号
+   ^/↑/⎇/真字形，g/9 只在串内算 ⌘）+ 单个主键（A-Z0-9/F1-F12），
+   前后不得粘 ASCII 字母数字；串长>=2 无条件修，单 ^ 串须行内
+   有按/快捷键/热键/键位语境才修（防 ^2 数学式）。 */
+static BOOL bsocr_is_modifier_glyph(unichar c) {
+    return c == 0x2303 || c == 0x2325 || c == 0x21E7 || c == 0x2318;
+}
+static unichar bsocr_modifier_map(unichar c) {
+    switch (c) {
+        case '^': return 0x2303; /* ⌃ */
+        case 0x2191: return 0x21E7; /* ↑ -> ⇧ */
+        case 0x2387: return 0x2325; /* ⎇ -> ⌥ */
+        case 'g': case '9': return 0x2318; /* ⌘ */
+        default: return c;
+    }
+}
+static BOOL bsocr_is_strong_modifier(unichar c) {
+    return c == '^' || c == 0x2191 || c == 0x2387 ||
+           bsocr_is_modifier_glyph(c);
+}
+static NSString *bsocr_fix_shortcuts(NSString *line) {
+    NSUInteger n = line.length;
+    BOOL context = [line rangeOfString:@"按"].location != NSNotFound ||
+        [line rangeOfString:@"快捷键"].location != NSNotFound ||
+        [line rangeOfString:@"热键"].location != NSNotFound ||
+        [line rangeOfString:@"键位"].location != NSNotFound;
+    NSMutableString *out = [NSMutableString stringWithCapacity:n];
+    for (NSUInteger i = 0; i < n; ) {
+        unichar c = [line characterAtIndex:i];
+        BOOL start = bsocr_is_strong_modifier(c) ||
+            ((c == 'g' || c == '9') && i + 1 < n &&
+             bsocr_is_strong_modifier([line characterAtIndex:i + 1]));
+        BOOL prevOk = i == 0 ||
+            !bsocr_is_ascii_alnum([line characterAtIndex:i - 1]);
+        if (!start || !prevOk) {
+            [out appendFormat:@"%C", c]; i++; continue;
+        }
+        NSUInteger j = i;
+        BOOL hasStrong = NO, hasMisread = NO;
+        while (j < n) {
+            unichar d = [line characterAtIndex:j];
+            if (bsocr_is_strong_modifier(d)) {
+                hasStrong = YES;
+                if (!bsocr_is_modifier_glyph(d)) hasMisread = YES;
+                j++;
+            } else if ((d == 'g' || d == '9') && j + 1 < n &&
+                       (bsocr_is_strong_modifier(
+                            [line characterAtIndex:j + 1]) ||
+                        (([line characterAtIndex:j + 1] >= 'A' &&
+                          [line characterAtIndex:j + 1] <= 'Z') ||
+                         ([line characterAtIndex:j + 1] >= '0' &&
+                          [line characterAtIndex:j + 1] <= '9')))) {
+                hasMisread = YES; j++;
+            } else break;
+        }
+        NSUInteger runLen = j - i;
+        NSUInteger keyLen = 0;
+        if (j < n) {
+            unichar k = [line characterAtIndex:j];
+            if ((k >= 'A' && k <= 'Z') || (k >= '0' && k <= '9')) {
+                keyLen = 1;
+                if (k == 'F' && j + 1 < n &&
+                    [line characterAtIndex:j + 1] >= '1' &&
+                    [line characterAtIndex:j + 1] <= '9') {
+                    keyLen = 2;
+                    if (j + 2 < n &&
+                        [line characterAtIndex:j + 2] >= '0' &&
+                        [line characterAtIndex:j + 2] <= '9' &&
+                        [line characterAtIndex:j + 1] == '1')
+                        keyLen = 3;
+                }
+            }
+        }
+        BOOL nextOk = j + keyLen >= n ||
+            !bsocr_is_ascii_alnum([line characterAtIndex:j + keyLen]);
+        if (hasStrong && hasMisread && keyLen > 0 && nextOk &&
+            (runLen >= 2 || context)) {
+            for (NSUInteger t = i; t < j; t++)
+                [out appendFormat:@"%C",
+                    bsocr_modifier_map([line characterAtIndex:t])];
+            [out appendString:[line substringWithRange:
+                NSMakeRange(j, keyLen)]];
+            i = j + keyLen;
+        } else {
+            [out appendFormat:@"%C", c]; i++;
+        }
+    }
+    /* 同音形近词慎修：出发只在接 OCR/识别/快捷键等动作词时
+       才可能是触发误读（出发去机场/明天出发不动）。 */
+    NSRegularExpression *chufa = [NSRegularExpression
+        regularExpressionWithPattern:
+            @"出发(?=了?\\s*(?:[Oo][Cc][Rr]|识别|快捷键|热键|按钮|动作|浮层))"
+        options:0 error:nil];
+    return [chufa stringByReplacingMatchesInString:out options:0
+        range:NSMakeRange(0, out.length) withTemplate:@"触发"];
+}
 
 /* 多倍率投票对齐（2026-12-30）：旧版按行下标投票，某倍率多/少
    一行图标（く/G）后全行错位，计数 15 被错位票打成 115。
@@ -256,6 +359,7 @@ static NSString *bsocr_normalize(NSString *text) {
             line = [line substringFromIndex:1];
         line = [line stringByTrimmingCharactersInSet:
             [NSCharacterSet whitespaceCharacterSet]];
+        line = bsocr_fix_shortcuts(line);
         line = bsocr_pangu(line);
         line = [multiSpace stringByReplacingMatchesInString:line options:0
             range:NSMakeRange(0, line.length) withTemplate:@" "];

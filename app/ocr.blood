@@ -111,3 +111,16 @@ test "normalize icon glyphs, counts, pangu spacing (tweet sample)" {
         assert normalize("选项\nA\nB") == "选项\nA\nB"
     }
 }
+
+test "normalize shortcut modifier misreads and chufa context" {
+    provide { Native } {
+        assert normalize("你按 ^gO 先触发了 OCR") == "你按 ⌃⌘O 先触发了 OCR"
+        assert normalize("按^gO先") == "按 ⌃⌘O 先"
+        assert normalize("快捷键 ^⌘A 和 ⌃gO 和 ^9S") == "快捷键 ⌃⌘A 和 ⌃⌘O 和 ⌃⌘S"
+        assert normalize("你按 ^g0 先") == "你按 ⌃⌘0 先"
+        assert normalize("按 ^O 打开") == "按 ⌃O 打开"
+        assert normalize("公式 x^2 和 ^2 和 gO 和 9S 不动") == "公式 x^2 和 ^2 和 gO 和 9S 不动"
+        assert normalize("当我出发 ocr 的时候") == "当我触发 ocr 的时候"
+        assert normalize("明天出发去机场") == "明天出发去机场"
+    }
+}
