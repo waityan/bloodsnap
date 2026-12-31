@@ -209,6 +209,8 @@ void bs_app_toast(const uint8_t *utf8, size_t len);
 static NSTimer *g_delay_timer = nil;
 static int g_delay_remaining = 0;
 static int g_delay_total = 0;
+static int g_delay_kind = 0; /* 0=SCK 框选 1=系统 screencapture */
+static NSString *g_system_rect = nil; /* URL rect 直达（全局点坐标） */
 static void bs_delay_toast(NSString *text) {
     bs_app_toast((const uint8_t *)text.UTF8String,
                  strlen(text.UTF8String));
@@ -226,7 +228,9 @@ static void bs_delayed_capture_cancel(const char *reason, BOOL toast) {
                             @"Delayed capture cancelled"));
     bs_esc_state_changed();
 }
-static void bs_delayed_capture_start(int seconds, const char *source) {
+static void bs_system_capture_fire(void);
+static void bs_delayed_capture_start(int seconds, const char *source,
+                                     int kind) {
     if (g_delay_timer) { /* 倒计时中再触发 = 取消 */
         bs_delayed_capture_cancel("retrigger", YES);
         return;
@@ -235,8 +239,10 @@ static void bs_delayed_capture_start(int seconds, const char *source) {
     if (seconds > 30) seconds = 30;
     g_delay_total = seconds;
     g_delay_remaining = seconds;
+    g_delay_kind = kind;
     bs_log_ns([NSString stringWithFormat:
-        @"delayed capture start source=%s delay=%d", source, seconds]);
+        @"delayed capture start source=%s delay=%d kind=%s",
+        source, seconds, kind == 1 ? "system" : "region"]);
     bs_delay_toast([NSString stringWithFormat:
         BS_L(@"%d 秒后截图…打开要截的菜单（Esc 取消）",
              @"Capturing in %ds… open the menu you want (Esc to cancel)"),
@@ -257,14 +263,106 @@ static void bs_delayed_capture_start(int seconds, const char *source) {
         [g_delay_timer invalidate];
         g_delay_timer = nil;
         bs_log_ns([NSString stringWithFormat:
-            @"delayed capture fire delay=%d", g_delay_total]);
+            @"delayed capture fire delay=%d kind=%s", g_delay_total,
+            g_delay_kind == 1 ? "system" : "region"]);
         bs_esc_state_changed();
-        /* 正常框选入口：冻结帧此刻抓，菜单/系统提示进冻结帧 */
-        bs_dispatch_action(BS_ACTION_CAPTURE_REGION, "delayed", 5);
+        if (g_delay_kind == 1) {
+            bs_system_capture_fire();
+        } else {
+            /* 正常框选入口：冻结帧此刻抓，菜单/系统提示进冻结帧 */
+            bs_dispatch_action(BS_ACTION_CAPTURE_REGION, "delayed", 5);
+        }
     }];
     [[NSRunLoop mainRunLoop] addTimer:g_delay_timer
                               forMode:NSRunLoopCommonModes];
     bs_esc_state_changed(); /* Esc 轮询覆盖倒计时 */
+}
+
+/* ================= 系统截图路（2026-12-31 用户思路「调用系统的截图，
+   再二次处理」）====================================================
+   从 BloodSnap 进程内 spawn /usr/sbin/screencapture：TCC 责任进程
+   是本 app，借其屏幕录制授权出图（SSH/launchctl 会话无授权实测
+   rc=1 could not create image）。全屏落临时文件 -> 进标注窗二次
+   处理（标注/脱敏/复制/保存/贴图出口复用标注窗）。不全量替换：
+   冻结帧/元素点选/贴边是 SCK 路独有；系统交互选区 -i 与自家浮层
+   重复不做。密码弹窗/TCC 弹窗两路都截不了（系统级排除）。
+   失败 toast 明说并回退 SCK 框选，不静默。 */
+static void bs_system_capture_fire(void) {
+    if (!bs_permission_gate_action(BS_ACTION_CAPTURE_REGION,
+                                   "system", 5, 0)) {
+        bs_log_ns(@"system capture blocked reason=permission");
+        return;
+    }
+    NSString *rectStr = g_system_rect;
+    g_system_rect = nil;
+    double scale = 2.0;
+    if (!rectStr) {
+        /* 鼠标所在屏全屏（全局点坐标，screencapture -R 同系） */
+        NSPoint mouse = [NSEvent mouseLocation];
+        NSScreen *screen = [NSScreen mainScreen];
+        for (NSScreen *sc in [NSScreen screens])
+            if (NSPointInRect(mouse, sc.frame)) { screen = sc; break; }
+        uint32_t did = [screen.deviceDescription[@"NSScreenNumber"]
+                           unsignedIntValue];
+        CGRect b = CGDisplayBounds((CGDirectDisplayID)did);
+        scale = screen.backingScaleFactor;
+        rectStr = [NSString stringWithFormat:@"%.0f,%.0f,%.0f,%.0f",
+                   b.origin.x, b.origin.y, b.size.width, b.size.height];
+    }
+    NSString *tmp = [NSTemporaryDirectory()
+        stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"bloodsnap-system-%d.png",
+                                       getpid()]];
+    [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/screencapture"];
+    task.arguments = @[@"-x",
+                       [@"-R" stringByAppendingString:rectStr], tmp];
+    NSPipe *errPipe = [NSPipe pipe];
+    task.standardError = errPipe;
+    bs_log_ns([NSString stringWithFormat:
+        @"system capture spawn screencapture -x -R%@ -> %@", rectStr, tmp]);
+    __block BOOL launched = YES;
+    @try { [task launch]; }
+    @catch (NSException *e) {
+        launched = NO;
+        bs_log_ns([NSString stringWithFormat:
+            @"system capture launch exception %@", e.reason ?: @"?"]);
+    }
+    if (!launched) {
+        bs_delay_toast(BS_L(@"系统截图失败，已回退框选",
+                            @"System capture failed; falling back to region"));
+        bs_dispatch_action(BS_ACTION_CAPTURE_REGION, "system-fallback", 5);
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [task waitUntilExit];
+        NSData *errData = [errPipe.fileHandleForReading
+                              readDataToEndOfFile];
+        NSString *errStr = [[NSString alloc] initWithData:errData
+            encoding:NSUTF8StringEncoding] ?: @"";
+        NSData *png = [NSData dataWithContentsOfFile:tmp];
+        int rc = task.terminationStatus;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            bs_log_ns([NSString stringWithFormat:
+                @"system capture done rc=%d bytes=%lu rect=%@ stderr=%@",
+                rc, (unsigned long)png.length, rectStr,
+                [errStr stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]]]);
+            [[NSFileManager defaultManager] removeItemAtPath:tmp
+                                                       error:nil];
+            if (rc == 0 && png.length > 0 &&
+                bs_app_annotate(png.bytes, png.length, scale)) {
+                bs_log_ns(@"system capture -> annotate window opened");
+                bs_esc_state_changed();
+            } else {
+                bs_delay_toast(BS_L(@"系统截图失败，已回退框选",
+                    @"System capture failed; falling back to region"));
+                bs_dispatch_action(BS_ACTION_CAPTURE_REGION,
+                                   "system-fallback", 5);
+            }
+        });
+    });
 }
 /* URL cancel 状态：长截图运行中置标志，循环泵事件后读到即停。 */
 static volatile int g_long_running = 0;
@@ -768,7 +866,8 @@ static void bs_show_status_menu(void) {
 - (void)menuAction:(NSMenuItem *)sender {
     int tag = (int)sender.tag;
     if (tag == 9) { bs_show_panel(); return; }
-    if (tag == 10) { bs_delayed_capture_start(3, "menu"); return; }
+    if (tag == 10) { bs_delayed_capture_start(3, "menu", 0); return; }
+    if (tag == 11) { bs_delayed_capture_start(3, "menu", 1); return; }
     if (tag >= 0 && tag < BS_ACTION_COUNT) {
         bs_dispatch_action(tag, "menu", 5);
         return;
@@ -877,6 +976,8 @@ static void bs_hide_panel_if_shown(void);
        capture 可带 &out=copy|save|pin|annotate（默认 copy）。
        capture 可带 ?delay=3（1-30 秒）：延迟截图倒计时后走框选
        入口，截菜单下拉/系统提示用；倒计时中再触发同 URL = 取消。
+       action/system[?delay=3][&rect=x,y,w,h]：系统 screencapture
+       全屏（或 rect）-> 标注窗；delay 缺省 0 立即执行。
        long 带 rect 默认自动滚动，&mode=manual 进手动跟拍。
        无 rect 时与热键一致（出框选浮层等选区；fullscreen/pin 直达）。 */
 static void bs_url_cancel(void) {
@@ -956,8 +1057,9 @@ static void bs_handle_url(NSURL *u) {
     };
     BOOL is_cancel = [name isEqualToString:@"cancel"];
     BOOL is_esc = [name isEqualToString:@"esc"];
+    BOOL is_system = [name isEqualToString:@"system"];
     NSNumber *action_num = action_map[name];
-    if (!is_cancel && !is_esc && !action_num) {
+    if (!is_cancel && !is_esc && !is_system && !action_num) {
         bs_log_ns([NSString stringWithFormat:
             @"url action rejected unknown action=%@ url=%@",
             name, u.absoluteString]);
@@ -980,7 +1082,7 @@ static void bs_handle_url(NSURL *u) {
         bs_esc_simulate_press();
         return;
     }
-    int action = action_num.intValue;
+    int action = action_num ? action_num.intValue : -1;
     NSURLComponents *comp = [NSURLComponents componentsWithURL:u
                                        resolvingAgainstBaseURL:NO];
     NSMutableDictionary<NSString *, NSString *> *q =
@@ -988,6 +1090,21 @@ static void bs_handle_url(NSURL *u) {
     for (NSURLQueryItem *item in comp.queryItems)
         if (item.name && item.value) q[item.name.lowercaseString] = item.value;
     NSString *rect_str = q[@"rect"];
+    if (is_system) {
+        int delay = q[@"delay"] ? q[@"delay"].intValue : 0;
+        if (delay < 0 || delay > 30 ||
+            (q[@"delay"] && ![q[@"delay"] isEqualToString:
+                [NSString stringWithFormat:@"%d", delay]])) {
+            bs_log_ns([NSString stringWithFormat:
+                @"url action rejected bad delay=%@ action=system",
+                q[@"delay"] ?: @"(none)"]);
+            return;
+        }
+        g_system_rect = rect_str; /* nil=鼠标屏全屏 */
+        if (delay > 0) bs_delayed_capture_start(delay, "url", 1);
+        else bs_system_capture_fire();
+        return;
+    }
     if (q[@"delay"]) {
         int delay = q[@"delay"].intValue;
         if (action != BS_ACTION_CAPTURE_REGION || rect_str ||
@@ -999,7 +1116,7 @@ static void bs_handle_url(NSURL *u) {
                 q[@"delay"], name, rect_str ?: @"(none)"]);
             return;
         }
-        bs_delayed_capture_start(delay, "url");
+        bs_delayed_capture_start(delay, "url", 0);
         return;
     }
     if (!rect_str) {
@@ -1215,6 +1332,14 @@ static void bs_build_menu(void) {
     delayItem.target = g_menu_target;
     delayItem.tag = 10;
     [menu addItem:delayItem];
+    /* 系统截图：screencapture 全屏 -> 标注窗二次处理（可选路） */
+    NSMenuItem *sysItem = [[NSMenuItem alloc]
+        initWithTitle:BS_L(@"系统截图（延迟 3 秒）",
+                           @"System Capture (3s)")
+               action:@selector(menuAction:) keyEquivalent:@""];
+    sysItem.target = g_menu_target;
+    sysItem.tag = 11;
+    [menu addItem:sysItem];
     [menu addItem:[NSMenuItem separatorItem]];
     struct { NSString *title; int tag; } extra[] = {
         {BS_L(@"打开操作面板", @"Open Panel"), 9},

@@ -147,6 +147,20 @@ What BloodSnap can and cannot capture, verified on-device:
   either. Workarounds: photograph the screen with your phone, or
   screenshot the surrounding UI first and trigger the prompt after.
 
+Two capture paths, deliberately kept side by side:
+
+- **ScreenCaptureKit path (default)** — region/fullscreen/OCR/scroll
+  with frozen frame, element picking, and edge snapping. This is the
+  only path with those; it is not replaced.
+- **System path (optional)** — menu item *System Capture (3s)* spawns
+  `/usr/sbin/screencapture` from inside BloodSnap (borrowing its
+  screen-recording grant), captures fullscreen after the countdown,
+  and opens the result in the annotate window for secondary
+  processing (annotate / auto-redact / copy / save / pin). Same
+  system-UI coverage and same hard boundary: password prompts are
+  invisible to both paths. On failure it says so and falls back to
+  region capture. Also `bloodsnap://action/system?delay=3`.
+
 ## Build
 
 Requires macOS (Apple Silicon) and the Blood toolchain 0.0.26 (pinned;
@@ -349,6 +363,17 @@ dmg、装完约 280MB（竞品口径）；我们旧的单功能 OCRSnap 876K 只
   窗口服务器层系统级排除，任何截图 API 都看不到，系统自带
   ⌘⇧4 同样截不了。替代办法：用手机拍屏，或先截周围界面、
   再触发弹窗。
+
+两条截图路并存，不互相替换：
+
+- **ScreenCaptureKit 路（默认）**：框选/全屏/OCR/滚动，带冻结帧、
+  元素点选、贴边——这些只有这条路有，不全量替换。
+- **系统路（可选）**：菜单「系统截图（延迟 3 秒）」从 BloodSnap
+  进程内调用系统 `screencapture`（借本 app 的屏幕录制授权），
+  倒计时后全屏落临时文件，进标注窗二次处理（标注/脱敏/复制/
+  保存/贴图）。系统 UI 覆盖与硬边界与 SCK 路相同：密码弹窗
+  两路都截不了。失败 toast 明说并回退框选。URL 动作开启时也
+  可用 `bloodsnap://action/system?delay=3`。
 
 ## 构建
 
