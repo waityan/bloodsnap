@@ -141,11 +141,15 @@ What BloodSnap can and cannot capture, verified on-device:
 - **Menu dropdowns / transient system prompts** — they close the
   moment a capture is triggered, so use **Delayed Capture (3 s)**:
   start the countdown, open the menu, and it is in the frozen frame.
-- **TCC permission dialogs, password prompts (SecurityAgent), and the
-  lock screen** — excluded by macOS itself at the window-server
-  level; no capture API can see them, and the system ⌘⇧4 cannot
-  either. Workarounds: photograph the screen with your phone, or
-  screenshot the surrounding UI first and trigger the prompt after.
+- **Administrator password prompts (SecurityAgent)** — capturable
+  with **Delayed Capture** on this Mac (macOS 27, verified
+  2026-12-31): start the countdown, trigger the prompt, and it is in
+  the ScreenCaptureKit frozen frame. Do not type the password before
+  capture. TCC permission dialogs were not separately verified.
+- **Lock screen** — not capturable; capture is refused/black while
+  the session is locked.
+
+![Administrator password prompt in a delayed-capture frozen frame (username redacted)](docs/password-dialog-delayed.png)
 
 Two capture paths, deliberately kept side by side:
 
@@ -156,10 +160,11 @@ Two capture paths, deliberately kept side by side:
   `/usr/sbin/screencapture` from inside BloodSnap (borrowing its
   screen-recording grant), captures fullscreen after the countdown,
   and opens the result in the annotate window for secondary
-  processing (annotate / auto-redact / copy / save / pin). Same
-  system-UI coverage and same hard boundary: password prompts are
-  invisible to both paths. On failure it says so and falls back to
-  region capture. Also `bloodsnap://action/system?delay=3`.
+  processing (annotate / auto-redact / copy / save / pin). For
+  password prompts use the delayed ScreenCaptureKit path above; the
+  system `screencapture` path was not verified for SecurityAgent
+  prompts. On failure it says so and falls back to region capture.
+  Also `bloodsnap://action/system?delay=3`.
 
 ## Build
 
@@ -359,10 +364,13 @@ dmg、装完约 280MB（竞品口径）；我们旧的单功能 OCRSnap 876K 只
   （`includeMenuBar`）。
 - **菜单下拉 / 一触发就消失的系统提示**：用**延迟截图 3 秒**——
   先启动倒计时，再打开菜单，到点冻结帧里就有菜单。
-- **TCC 授权弹窗、密码弹窗（SecurityAgent）、锁屏**：macOS 在
-  窗口服务器层系统级排除，任何截图 API 都看不到，系统自带
-  ⌘⇧4 同样截不了。替代办法：用手机拍屏，或先截周围界面、
-  再触发弹窗。
+- **管理员密码弹窗（SecurityAgent）**：本机（macOS 27）已实测
+  能用**延迟截图**截到（2026-12-31）——先启动倒计时，再触发
+  弹窗，到点弹窗就在 ScreenCaptureKit 冻结帧里。截图前不要输入
+  密码。TCC 授权弹窗未单独验证。
+- **锁屏**：截不了，会话锁定时捕获被拒/黑屏。
+
+![延迟截图冻结帧里的管理员密码弹窗（用户名已打码）](docs/password-dialog-delayed.png)
 
 两条截图路并存，不互相替换：
 
@@ -371,9 +379,10 @@ dmg、装完约 280MB（竞品口径）；我们旧的单功能 OCRSnap 876K 只
 - **系统路（可选）**：菜单「系统截图（延迟 3 秒）」从 BloodSnap
   进程内调用系统 `screencapture`（借本 app 的屏幕录制授权），
   倒计时后全屏落临时文件，进标注窗二次处理（标注/脱敏/复制/
-  保存/贴图）。系统 UI 覆盖与硬边界与 SCK 路相同：密码弹窗
-  两路都截不了。失败 toast 明说并回退框选。URL 动作开启时也
-  可用 `bloodsnap://action/system?delay=3`。
+  保存/贴图）。密码弹窗请用上面的延迟 ScreenCaptureKit 路；
+  系统 `screencapture` 路未对 SecurityAgent 弹窗做验证。失败
+  toast 明说并回退框选。URL 动作开启时也可用
+  `bloodsnap://action/system?delay=3`。
 
 ## 构建
 
