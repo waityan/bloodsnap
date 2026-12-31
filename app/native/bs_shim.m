@@ -485,12 +485,25 @@ SCContentFilter *bs_capture_filter(
             if (title.length) [keptTitles addObject:title];
         }
     }
+    SCContentFilter *filter = [[SCContentFilter alloc]
+        initWithDisplay:display excludingWindows:excluded];
+    /* 菜单栏显式入图（2026-12-31 用户「系统级的提示截图不了」）：
+       includeMenuBar macOS 14.2+（本 app 最低 15.0，守卫仍写明）；
+       通知横幅/Dock 本就在 display 过滤内。TCC/密码弹窗与锁屏是
+       系统级排除，任何 filter 都拿不到（README 边界说明）。 */
+    NSString *menuBarState = @"unavailable";
+    if (@available(macOS 14.2, *)) {
+        filter.includeMenuBar = YES;
+        menuBarState = filter.includeMenuBar ? @"1" : @"0";
+    }
     NSString *line = [NSString stringWithFormat:
         @"capture filter context=%@ excluded=[%@] "
-        @"excluded_offscreen=%d kept_own=%d kept=[%@]",
+        @"excluded_offscreen=%d kept_own=%d kept=[%@] "
+        @"include_menu_bar=%@",
         context, [excludedRoles componentsJoinedByString:@","],
         excludedOffscreen, keptOwn,
-        [keptTitles componentsJoinedByString:@","]];
+        [keptTitles componentsJoinedByString:@","],
+        menuBarState];
     if (logEveryTime) {
         bs_shim_log(line);
     } else {
@@ -501,8 +514,7 @@ SCContentFilter *bs_capture_filter(
             bs_shim_log(line);
         }
     }
-    return [[SCContentFilter alloc] initWithDisplay:display
-                                   excludingWindows:excluded];
+    return filter;
 }
 
 /* ================= 冻结帧（2026-12-30 用户令） =================
@@ -2713,7 +2725,7 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
     y -= 52;
     bs_settings_label(BS_L(@"关于", @"About"), 20, y + 4, 170, content);
     NSTextField *about = bs_settings_label(
-        BS_L(@"BloodSnap 0.3.9 小截图工具", @"BloodSnap 0.3.9 screenshot tool"),
+        BS_L(@"BloodSnap 0.3.10 小截图工具", @"BloodSnap 0.3.10 screenshot tool"),
         198, y + 4, width - 218, content);
     about.font = [NSFont systemFontOfSize:13];
     y -= 36;

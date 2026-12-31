@@ -5,8 +5,8 @@ with thin Objective-C shims for AppKit / ScreenCaptureKit / Vision. It was
 built as a deliberate field test: can Blood ship a real, daily-use desktop
 utility — small, native-feeling, iterated fast by an AI agent — today?
 
-**The headline number: the whole `.app` is about 0.8 MB** (820 KB
-installed at 0.3.9, the current version), menu-bar resident, no Dock
+**The headline number: the whole `.app` is about 0.8 MB** (868 KB
+installed at 0.3.10, the current version), menu-bar resident, no Dock
 icon, single instance.
 
 | Tool | Size | Scope |
@@ -72,6 +72,12 @@ else gets English. Force it with `BLOODSNAP_LANG=zh|en`.
   after capture, annotation defaults, OCR engine status, optional
   `bloodsnap://` URL actions (off by default).
 - **Esc exits** whatever capture operation is on top, in every state.
+- **Delayed capture (3 s)** — menu-bar menu item for shooting menu
+  dropdowns and system prompts that vanish the moment a capture is
+  triggered: a per-second countdown toast gives you time to open the
+  menu, then the normal region overlay opens on a frozen frame taken
+  at that moment, menu included. Esc (or triggering again) cancels.
+  Also `bloodsnap://action/capture?delay=3` when URL actions are on.
 - **Idle memory trim** — after 60 s idle (tunable via
   `BLOODSNAP_IDLE_TRIM_S`) the resident app releases frozen frames /
   caches and returns malloc pages, logging phys_footprint before/after
@@ -125,6 +131,21 @@ compute cores are Blood's proven sweet spot for us so far.
 
 The app asks for permissions itself and links straight to the right
 System Settings page; the panel footer shows both states, refreshed live.
+
+## Capture boundaries (system UI)
+
+What BloodSnap can and cannot capture, verified on-device:
+
+- **Menu bar, notification banners, Dock** — capturable. The capture
+  filter explicitly includes the menu bar (`includeMenuBar`).
+- **Menu dropdowns / transient system prompts** — they close the
+  moment a capture is triggered, so use **Delayed Capture (3 s)**:
+  start the countdown, open the menu, and it is in the frozen frame.
+- **TCC permission dialogs, password prompts (SecurityAgent), and the
+  lock screen** — excluded by macOS itself at the window-server
+  level; no capture API can see them, and the system ⌘⇧4 cannot
+  either. Workarounds: photograph the screen with your phone, or
+  screenshot the surrounding UI first and trigger the prompt after.
 
 ## Build
 
@@ -244,7 +265,7 @@ ecosystem matures.
 
 用 [Blood](https://blood.dev) 写的 macOS 截图工具，AppKit /
 ScreenCaptureKit / Vision 走薄 ObjC shim。本仓库定位为 Blood 桌面工具
-实证案例：整个 `.app` 约 **0.8 MB**（0.3.9 现行版装完 852K），菜单栏
+实证案例：整个 `.app` 约 **0.8 MB**（0.3.10 现行版装完 868K），菜单栏
 常驻、无 Dock 图标、单实例，五件功能全齐——框选/全屏/滚动截屏、
 OCR 取字、贴图、标注、自定义快捷键与设置。对照：PixPin 约 150MB
 dmg、装完约 280MB（竞品口径）；我们旧的单功能 OCRSnap 876K 只做 OCR。
@@ -284,6 +305,10 @@ dmg、装完约 280MB（竞品口径）；我们旧的单功能 OCRSnap 876K 只
 - **设置**：开机自启、保存目录、PNG/JPG、截图后默认动作、标注默认、
   OCR 引擎状态、可选 `bloodsnap://` URL 触发（默认关）。
 - **Esc 退出**当前最上层截图操作，全状态有效。
+- **延迟截图 3 秒**：菜单栏菜单项，专截一触发截图就消失的菜单下拉/
+  系统提示——倒计时 toast 每秒提示，期间打开要截的菜单，到点走正常
+  框选入口，冻结帧在那一刻抓、菜单进冻结帧。Esc 或再触发取消。
+  URL 动作开启时也可用 `bloodsnap://action/capture?delay=3`。
 - **空闲内存回收**：空闲满 60 秒（`BLOODSNAP_IDLE_TRIM_S` 可调）
   释放冻结帧/缓存并归还 malloc 页，日志记回收前后 phys_footprint
   （`idle trim …`）；空闲 footprint 约 12MB。
@@ -311,6 +336,19 @@ dmg、装完约 280MB（竞品口径）；我们旧的单功能 OCRSnap 876K 只
 - **辅助功能**：仅自动滚动按钮需要，手动滚动不需要。
 
 没权限时 app 自己请求并直达系统设置对应页；面板底部实时显示两项状态。
+
+## 截图边界（系统级提示）
+
+实测结论，哪些能截、哪些截不了：
+
+- **菜单栏、通知横幅、Dock**：能截。抓屏过滤显式包含菜单栏
+  （`includeMenuBar`）。
+- **菜单下拉 / 一触发就消失的系统提示**：用**延迟截图 3 秒**——
+  先启动倒计时，再打开菜单，到点冻结帧里就有菜单。
+- **TCC 授权弹窗、密码弹窗（SecurityAgent）、锁屏**：macOS 在
+  窗口服务器层系统级排除，任何截图 API 都看不到，系统自带
+  ⌘⇧4 同样截不了。替代办法：用手机拍屏，或先截周围界面、
+  再触发弹窗。
 
 ## 构建
 

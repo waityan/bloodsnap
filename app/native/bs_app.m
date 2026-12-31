@@ -39,7 +39,31 @@ static void bs_log_rotate_if_needed(NSString *path) {
                                                  error:nil];
     }
 }
+/* 日志追加写：writeData:error: + @try/@catch 双保险，写失败静默
+   降级绝不崩（2026-12-31 16:38 崩溃：mouseMoved->hover 日志->
+   writeData 抛 NSFileHandleOperationException，app 死到 URL 拉起）。
+   返回是否写成功（selftest 注入 /dev/full 核失败路径）。 */
+static BOOL bs_append_line_to_file(NSString *path, NSString *line) {
+    @try {
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (!fh) {
+            return [line writeToFile:path atomically:YES
+                            encoding:NSUTF8StringEncoding error:nil];
+        }
+        NSError *err = nil;
+        unsigned long long endOff = 0;
+        BOOL ok = [fh seekToEndReturningOffset:&endOff error:&err] &&
+            [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]
+                    error:&err];
+        [fh closeAndReturnError:nil];
+        return ok;
+    } @catch (NSException *e) {
+        (void)e;
+        return NO;
+    }
+}
 static void bs_log_ns(NSString *msg) {
+  @try {
     /* formatter 常驻复用：长截图逐帧日志不再每行 alloc（CPU/内存 churn） */
     static NSDateFormatter *f = nil;
     if (!f) {
@@ -51,15 +75,9 @@ static void bs_log_ns(NSString *msg) {
     NSString *path = bs_log_path();
     static int log_counter = 0;
     if ((++log_counter % 200) == 0) bs_log_rotate_if_needed(path);
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-    if (!fh) {
-        [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        return;
-    }
-    [fh seekToEndOfFile];
-    [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-    [fh closeFile];
+    bs_append_line_to_file(path, line); /* 失败静默，stderr 仍出 */
     fprintf(stderr, "%s", line.UTF8String);
+  } @catch (NSException *e) { (void)e; /* 日志永不拖崩 app */ }
 }
 void bs_app_log(const uint8_t *utf8, size_t len) {
     NSString *s = [[NSString alloc] initWithBytes:utf8 length:len
@@ -177,6 +195,76 @@ static void bs_dispatch_action_ex(int action, const char *source, int code,
 static void bs_dispatch_action(int action, const char *source, int code) {
     bs_dispatch_action_ex(action, source, code, action,
                           (BSRect){0,0,0,0}, 0, 1, nil);
+}
+
+/* ================= 延迟截图（2026-12-31 用户「系统级的提示截图不了」）====
+   菜单下拉/系统提示在触发截图瞬间会被关闭或消失：延迟 3 秒给用户
+   打开要截的菜单/等提示出现，倒计时 toast 每秒提示，到点走正常
+   框选入口——冻结帧在那一刻抓，菜单/提示还在画面里进冻结帧。
+   入口：状态菜单「延迟截图 3 秒」/ URL action/capture?delay=3。
+   倒计时中 Esc 或再次触发 = 取消。toast 是临时窗，抓屏排除，
+   不会污染冻结帧。TCC/密码弹窗与锁屏是系统级排除，延迟也截不了
+   （README 边界说明）。 */
+void bs_app_toast(const uint8_t *utf8, size_t len);
+static NSTimer *g_delay_timer = nil;
+static int g_delay_remaining = 0;
+static int g_delay_total = 0;
+static void bs_delay_toast(NSString *text) {
+    bs_app_toast((const uint8_t *)text.UTF8String,
+                 strlen(text.UTF8String));
+}
+static void bs_delayed_capture_cancel(const char *reason, BOOL toast) {
+    if (!g_delay_timer) return;
+    [g_delay_timer invalidate];
+    g_delay_timer = nil;
+    bs_log_ns([NSString stringWithFormat:
+        @"delayed capture cancelled reason=%s remaining=%d",
+        reason, g_delay_remaining]);
+    g_delay_remaining = 0;
+    if (toast)
+        bs_delay_toast(BS_L(@"延迟截图已取消",
+                            @"Delayed capture cancelled"));
+    bs_esc_state_changed();
+}
+static void bs_delayed_capture_start(int seconds, const char *source) {
+    if (g_delay_timer) { /* 倒计时中再触发 = 取消 */
+        bs_delayed_capture_cancel("retrigger", YES);
+        return;
+    }
+    if (seconds < 1) seconds = 1;
+    if (seconds > 30) seconds = 30;
+    g_delay_total = seconds;
+    g_delay_remaining = seconds;
+    bs_log_ns([NSString stringWithFormat:
+        @"delayed capture start source=%s delay=%d", source, seconds]);
+    bs_delay_toast([NSString stringWithFormat:
+        BS_L(@"%d 秒后截图…打开要截的菜单（Esc 取消）",
+             @"Capturing in %ds… open the menu you want (Esc to cancel)"),
+        g_delay_remaining]);
+    g_delay_timer = [NSTimer timerWithTimeInterval:1.0 repeats:YES
+        block:^(NSTimer *timer) {
+        (void)timer;
+        g_delay_remaining--;
+        if (g_delay_remaining > 0) {
+            bs_log_ns([NSString stringWithFormat:
+                @"delayed capture tick remaining=%d", g_delay_remaining]);
+            bs_delay_toast([NSString stringWithFormat:
+                BS_L(@"%d 秒后截图…打开要截的菜单（Esc 取消）",
+                     @"Capturing in %ds… open the menu you want (Esc to cancel)"),
+                g_delay_remaining]);
+            return;
+        }
+        [g_delay_timer invalidate];
+        g_delay_timer = nil;
+        bs_log_ns([NSString stringWithFormat:
+            @"delayed capture fire delay=%d", g_delay_total]);
+        bs_esc_state_changed();
+        /* 正常框选入口：冻结帧此刻抓，菜单/系统提示进冻结帧 */
+        bs_dispatch_action(BS_ACTION_CAPTURE_REGION, "delayed", 5);
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:g_delay_timer
+                              forMode:NSRunLoopCommonModes];
+    bs_esc_state_changed(); /* Esc 轮询覆盖倒计时 */
 }
 /* URL cancel 状态：长截图运行中置标志，循环泵事件后读到即停。 */
 static volatile int g_long_running = 0;
@@ -680,6 +768,7 @@ static void bs_show_status_menu(void) {
 - (void)menuAction:(NSMenuItem *)sender {
     int tag = (int)sender.tag;
     if (tag == 9) { bs_show_panel(); return; }
+    if (tag == 10) { bs_delayed_capture_start(3, "menu"); return; }
     if (tag >= 0 && tag < BS_ACTION_COUNT) {
         bs_dispatch_action(tag, "menu", 5);
         return;
@@ -786,10 +875,16 @@ static void bs_hide_panel_if_shown(void);
        中心所在显示器换算为显示器内点坐标并钳制，像素 = 点 × 该屏
        backingScaleFactor（Retina 2x 时 PNG 边长为点数 2 倍）。
        capture 可带 &out=copy|save|pin|annotate（默认 copy）。
+       capture 可带 ?delay=3（1-30 秒）：延迟截图倒计时后走框选
+       入口，截菜单下拉/系统提示用；倒计时中再触发同 URL = 取消。
        long 带 rect 默认自动滚动，&mode=manual 进手动跟拍。
        无 rect 时与热键一致（出框选浮层等选区；fullscreen/pin 直达）。 */
 static void bs_url_cancel(void) {
     BOOL did = NO;
+    if (g_delay_timer) {
+        bs_delayed_capture_cancel("url-cancel", YES);
+        did = YES;
+    }
     if (bs_overlay_is_open()) {
         bs_overlay_close();
         bs_enqueue(2, BS_OVERLAY_CANCEL, (BSRect){0,0,0,0}, 0, 1);
@@ -893,6 +988,20 @@ static void bs_handle_url(NSURL *u) {
     for (NSURLQueryItem *item in comp.queryItems)
         if (item.name && item.value) q[item.name.lowercaseString] = item.value;
     NSString *rect_str = q[@"rect"];
+    if (q[@"delay"]) {
+        int delay = q[@"delay"].intValue;
+        if (action != BS_ACTION_CAPTURE_REGION || rect_str ||
+            delay < 1 || delay > 30 ||
+            ![q[@"delay"] isEqualToString:
+                [NSString stringWithFormat:@"%d", delay]]) {
+            bs_log_ns([NSString stringWithFormat:
+                @"url action rejected bad delay=%@ action=%@ rect=%@",
+                q[@"delay"], name, rect_str ?: @"(none)"]);
+            return;
+        }
+        bs_delayed_capture_start(delay, "url");
+        return;
+    }
     if (!rect_str) {
         if (q[@"out"])
             bs_log_ns(@"url note: out without rect ignored "
@@ -1099,6 +1208,13 @@ static void bs_build_menu(void) {
         [menu addItem:item];
         [g_action_items addObject:item];
     }
+    /* 延迟截图：截菜单下拉/系统提示用（触发即关菜单的解法） */
+    NSMenuItem *delayItem = [[NSMenuItem alloc]
+        initWithTitle:BS_L(@"延迟截图 3 秒", @"Delayed Capture (3s)")
+               action:@selector(menuAction:) keyEquivalent:@""];
+    delayItem.target = g_menu_target;
+    delayItem.tag = 10;
+    [menu addItem:delayItem];
     [menu addItem:[NSMenuItem separatorItem]];
     struct { NSString *title; int tag; } extra[] = {
         {BS_L(@"打开操作面板", @"Open Panel"), 9},
@@ -1265,7 +1381,7 @@ static void bs_build_panel(void) {
     name.font = [NSFont boldSystemFontOfSize:17];
     name.frame = NSMakeRect(pad + 46, headerY + 20, 150, 22);
     [content addSubview:name];
-    NSTextField *ver = [NSTextField labelWithString:@"0.3.9"];
+    NSTextField *ver = [NSTextField labelWithString:@"0.3.10"];
     ver.font = [NSFont systemFontOfSize:12];
     ver.textColor = [NSColor secondaryLabelColor];
     ver.frame = NSMakeRect(pad + 46, headerY + 2, 150, 16);
@@ -1385,7 +1501,7 @@ int bs_app_init(void) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         bs_log_ns([NSString stringWithFormat:
-            @"BloodSnap 0.3.9 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
+            @"BloodSnap 0.3.10 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
         bs_log_ns([NSString stringWithFormat:@"launch args=%@ pid=%d",
             [[NSProcessInfo processInfo].arguments
                 componentsJoinedByString:@" "],
@@ -1932,15 +2048,7 @@ void bs_app_dump_frame(const uint8_t *px, uint64_t px_len, int32_t w,
             name, w, h, ok, noteStr];
         NSString *logPath = [dir stringByAppendingPathComponent:
             @"matched.log"];
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:logPath];
-        if (!fh) {
-            [line writeToFile:logPath atomically:YES
-                     encoding:NSUTF8StringEncoding error:nil];
-        } else {
-            [fh seekToEndOfFile];
-            [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-            [fh closeFile];
-        }
+        bs_append_line_to_file(logPath, line); /* 同日志防崩路径 */
         if (seq == 0)
             bs_log_ns([NSString stringWithFormat:
                 @"debug frame dump on dir=%@", dir]);
@@ -3278,12 +3386,12 @@ static BOOL g_esc_in_exit = NO;
 
 /* OCR 引擎自重启守卫：截图操作进行中不重启（贴图/面板不算） */
 bool bs_app_capture_active(void) {
-    return g_follow_active || g_long_running ||
+    return g_delay_timer != nil || g_follow_active || g_long_running ||
            bs_overlay_is_open() ||
            (g_annotate && g_annotate.window.isVisible);
 }
 static BOOL bs_esc_any_state(void) {
-    return g_follow_active || g_long_running ||
+    return g_delay_timer != nil || g_follow_active || g_long_running ||
            bs_overlay_is_open() ||
            (g_annotate && g_annotate.window.isVisible) ||
            (g_permission_window && g_permission_window.isVisible) ||
@@ -3316,7 +3424,12 @@ static BOOL bs_esc_exit_internal(const char *source) {
     if (g_esc_in_exit) return YES;
     g_esc_in_exit = YES;
     BOOL did = YES;
-    if (g_follow_active || g_long_running) {
+    if (g_delay_timer) {
+        bs_log_ns([NSString stringWithFormat:
+            @"esc_exit state=delayed_capture source=%s remaining=%d",
+            source, g_delay_remaining]);
+        bs_delayed_capture_cancel("esc", YES);
+    } else if (g_follow_active || g_long_running) {
         bs_log_ns([NSString stringWithFormat:
             @"esc_exit state=follow source=%s detail=%s auto=%d "
             @"follow_active=%d",
@@ -3719,6 +3832,20 @@ int bs_app_selftest_evidence(const uint8_t *dir, size_t dir_len) {
                 bs_lang_is_zh() ? @"zh" : @"en",
                 bs_default_overlay_action(), ci, wi, filled,
                 jpgOk, pngOk]);
+        }
+        /* 日志写失败注入（0.3.10 崩溃修复）：/dev/full 写必失败
+           ENOSPC，旧 writeData 在此抛异常崩 app；新路径须返回 NO
+           且进程存活。正常临时文件追加须成功。不计入 mask。 */
+        {
+            BOOL fullOk = bs_append_line_to_file(@"/dev/full",
+                                                 @"injected\n");
+            NSString *tmpLog = [dirPath stringByAppendingPathComponent:
+                @"log-append-test.log"];
+            BOOL tmpOk = bs_append_line_to_file(tmpLog, @"line1\n") &&
+                         bs_append_line_to_file(tmpLog, @"line2\n");
+            bs_log_ns([NSString stringWithFormat:
+                @"selftest log_write_failure_injected dev_full_ok=%d "
+                @"tmp_append_ok=%d survived=1", fullOk, tmpOk]);
         }
         int tcc = bs_app_permission_status();
         bs_log_ns([NSString stringWithFormat:
