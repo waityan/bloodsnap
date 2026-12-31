@@ -238,6 +238,7 @@ bool bs_png_save_to_file(const uint8_t *png, size_t png_len, const char *path,
    （挂着选目录 sheet 时不算，Esc 先归 sheet）；esc 返回
    0 无窗/有 sheet、1 取消改键录制、2 关闭设置窗。 */
 bool bs_settings_is_visible(void);
+bool bs_settings_hide_for_capture(void);
 int bs_settings_esc(void);
 typedef void (*BSHotkeyChangeCallback)(const BSHotkeyTable *table, void *ctx);
 void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,

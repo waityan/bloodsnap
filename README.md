@@ -6,7 +6,7 @@ built as a deliberate field test: can Blood ship a real, daily-use desktop
 utility — small, native-feeling, iterated fast by an AI agent — today?
 
 **The headline number: the whole `.app` is about 0.8 MB** (868 KB
-installed at 0.3.11, the current version), menu-bar resident, no Dock
+installed at 0.3.12, the current version), menu-bar resident, no Dock
 icon, single instance.
 
 | Tool | Size | Scope |
@@ -285,7 +285,7 @@ ecosystem matures.
 
 用 [Blood](https://blood.dev) 写的 macOS 截图工具，AppKit /
 ScreenCaptureKit / Vision 走薄 ObjC shim。本仓库定位为 Blood 桌面工具
-实证案例：整个 `.app` 约 **0.8 MB**（0.3.11 现行版），菜单栏
+实证案例：整个 `.app` 约 **0.8 MB**（0.3.12 现行版），菜单栏
 常驻、无 Dock 图标、单实例，五件功能全齐——框选/全屏/滚动截屏、
 OCR 取字、贴图、标注、自定义快捷键与设置。对照：PixPin 约 150MB
 dmg、装完约 280MB（竞品口径）；我们旧的单功能 OCRSnap 876K 只做 OCR。

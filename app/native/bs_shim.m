@@ -916,13 +916,19 @@ enum { BS_SNAP_SCREEN = 0, BS_SNAP_VISIBLE = 1, BS_SNAP_WINDOW = 2 };
         self.toolbar = [NSMutableArray array];
         /* 左右顺序（2026-12-30 用户定）：取消在最左、复制（主按钮）
            在最右；回车=复制逻辑不变。 */
-        NSArray<NSString *> *titles = @[
-            BS_L(@"取消", @"Cancel"), BS_L(@"滚动截屏", @"Scroll Capture"),
-            @"OCR", BS_L(@"标注", @"Annotate"), BS_L(@"贴图", @"Pin"),
-            BS_L(@"保存", @"Save"), BS_L(@"复制", @"Copy")];
+        /* OCR 模式只留一个主按钮「复制文字」（2026-12-31 用户定）：
+           回车/双击同效，Esc 取消；普通/滚动模式工具条不变。 */
+        NSArray<NSString *> *titles = mode == BS_OVERLAY_MODE_OCR
+            ? @[BS_L(@"复制文字", @"Copy Text")]
+            : @[BS_L(@"取消", @"Cancel"), BS_L(@"滚动截屏", @"Scroll Capture"),
+                @"OCR", BS_L(@"标注", @"Annotate"), BS_L(@"贴图", @"Pin"),
+                BS_L(@"保存", @"Save"), BS_L(@"复制", @"Copy")];
         int actions[] = {BS_OVERLAY_CANCEL, BS_OVERLAY_LONG, BS_OVERLAY_OCR,
                          BS_OVERLAY_ANNOTATE, BS_OVERLAY_PIN, BS_OVERLAY_SAVE,
                          BS_OVERLAY_COPY};
+        int ocr_actions[] = {BS_OVERLAY_OCR};
+        int *mode_actions = mode == BS_OVERLAY_MODE_OCR ? ocr_actions
+                                                        : actions;
         for (NSUInteger i = 0; i < titles.count; i++) {
             BSOpaqueButton *btn = [BSOpaqueButton
                 buttonWithFrame:NSMakeRect(0, 0, 64, 28)
@@ -937,8 +943,8 @@ enum { BS_SNAP_SCREEN = 0, BS_SNAP_VISIBLE = 1, BS_SNAP_WINDOW = 2 };
             int primary = mode == BS_OVERLAY_MODE_OCR ? BS_OVERLAY_OCR
                         : mode == BS_OVERLAY_MODE_SCROLL ? BS_OVERLAY_LONG
                         : bs_default_overlay_action();
-            if (actions[i] == primary) btn.bsPrimary = YES;
-            btn.tag = actions[i];
+            if (mode_actions[i] == primary) btn.bsPrimary = YES;
+            btn.tag = mode_actions[i];
             btn.hidden = YES;
             btn.wantsLayer = YES;
             btn.layer.zPosition = 5;
@@ -1918,35 +1924,71 @@ bool bs_overlay_show(BSOverlayCallback cb, void *ctx, int mode) {
 
 /* ================= 快捷键录制设置窗 ================= */
 
+static void bs_settings_log(NSString *msg);
 @interface BSHotkeyRecorderButton : BSOpaqueButton
 @property (nonatomic) BOOL recording;
 - (void)cancelRecording;
 @property (nonatomic) int actionId;
 @property (nonatomic, copy) void (^onRecord)(int action, BSChord chord);
+@property (nonatomic, copy) void (^onBegin)(int action);
+@property (nonatomic, copy) void (^onCancel)(int action);
 @property (nonatomic, copy) NSString *boundTitle;
+@property (nonatomic, strong) id keyMonitor;
 @end
 
 @implementation BSHotkeyRecorderButton
 - (BOOL)acceptsFirstResponder { return YES; }
+- (void)stopMonitor {
+    if (self.keyMonitor) {
+        [NSEvent removeMonitor:self.keyMonitor];
+        self.keyMonitor = nil;
+    }
+}
+/* 录制截获（2026-12-31 改键卡死根因修复）：
+   1. 全局热键由控制器在 onBegin 时整表注销——否则按现行组合
+      （如 ⌃⌘O）先触发动作浮层，录制控件永远收不到键；
+   2. 本地事件监听在菜单 key equivalent 之前截获——否则 ⌘ 组合
+      被菜单/窗口 performKeyEquivalent 先吃掉，keyDown 到不了。 */
 - (void)mouseDown:(NSEvent *)event {
     (void)event;
+    if (_recording) return;
     _recording = YES;
     self.bsEmphasized = YES;
     self.title = BS_L(@"请按下组合键…(Esc 取消)",
                           @"Press the combination… (Esc to cancel)");
+    [NSApp activateIgnoringOtherApps:YES];
+    [self.window makeKeyAndOrderFront:nil];
     [self.window makeFirstResponder:self];
+    __weak BSHotkeyRecorderButton *weak_self = self;
+    self.keyMonitor = [NSEvent
+        addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+        handler:^NSEvent *(NSEvent *ev) {
+            BSHotkeyRecorderButton *b = weak_self;
+            if (!b || !b.recording) return ev;
+            [b handleRecordEvent:ev];
+            return nil; /* 录制中吞掉一切按键，不漏给菜单/浮层 */
+        }];
+    bs_settings_log([NSString stringWithFormat:
+        @"hotkey record begin action=%d global_suspended=1", self.actionId]);
+    if (self.onBegin) self.onBegin(self.actionId);
 }
 - (void)cancelRecording {
+    if (!_recording) return;
     _recording = NO;
     self.bsEmphasized = NO;
+    [self stopMonitor];
     self.title = self.boundTitle ?: @"";
+    bs_settings_log([NSString stringWithFormat:
+        @"hotkey record cancelled action=%d", self.actionId]);
+    if (self.onCancel) self.onCancel(self.actionId);
 }
-- (void)keyDown:(NSEvent *)event {
-    if (!_recording) { [super keyDown:event]; return; }
-    if (event.keyCode == 53) {
-        /* 录制中 Esc 只取消录制（中央出口 settings 分支处理），
-           再按一次才关设置窗。 */
-        bs_esc_exit_topmost("key");
+- (void)handleRecordEvent:(NSEvent *)event {
+    if (!_recording) return;
+    if (event.keyCode == 53 &&
+        !(event.modifierFlags & (NSEventModifierFlagCommand |
+            NSEventModifierFlagOption | NSEventModifierFlagControl |
+            NSEventModifierFlagShift))) {
+        [self cancelRecording]; /* Esc 只取消录制，再按才关设置窗 */
         return;
     }
     /* 纯修饰键按下不算组合,等主键 */
@@ -1955,7 +1997,19 @@ bool bs_overlay_show(BSOverlayCallback cb, void *ctx, int mode) {
                       ns_mods_to_bs(event.modifierFlags) };
     _recording = NO;
     self.bsEmphasized = NO;
+    [self stopMonitor];
     if (self.onRecord) self.onRecord(self.actionId, chord);
+}
+- (void)keyDown:(NSEvent *)event {
+    if (!_recording) { [super keyDown:event]; return; }
+    [self handleRecordEvent:event];
+}
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (_recording && event.type == NSEventTypeKeyDown) {
+        [self handleRecordEvent:event];
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
 }
 @end
 
@@ -2014,6 +2068,7 @@ static void bs_settings_destroy(void);
 @property (nonatomic) BSHotkeyTable *table;
 @property (nonatomic) BSHotkeyCallback hotkeyCb;
 @property (nonatomic) void *hotkeyCtx;
+@property (nonatomic) BOOL hotkeysSuspended;
 @property (nonatomic) BSHotkeyChangeCallback onChange;
 @property (nonatomic) void *changeCtx;
 @end
@@ -2023,6 +2078,8 @@ static void bs_settings_destroy(void);
 /* 红叉关闭后销毁控制器+窗口（异步，避开 close 通知期 dealloc） */
 - (void)windowWillClose:(NSNotification *)note {
     (void)note;
+    for (BSHotkeyRecorderButton *b in self.recorders)
+        if (b.recording) [b cancelRecording];
     dispatch_async(dispatch_get_main_queue(), ^{
         bs_settings_destroy();
         bs_esc_state_changed();
@@ -2070,35 +2127,129 @@ static void bs_settings_destroy(void);
     return YES;
 }
 
+/* 录制开始：整表注销全局热键（防现行组合触发动作），
+   其他录制按钮先取消。录制/冲突弹窗结束统一恢复。 */
+- (void)beginRecording:(int)action {
+    for (BSHotkeyRecorderButton *b in self.recorders)
+        if (b.actionId != action && b.recording) [b cancelRecording];
+    if (!self.hotkeysSuspended) {
+        bs_hotkeys_unregister_all();
+        self.hotkeysSuspended = YES;
+    }
+}
+- (void)resumeHotkeysIfIdle {
+    for (BSHotkeyRecorderButton *b in self.recorders)
+        if (b.recording) return;
+    if (self.window.attachedSheet) return; /* 冲突弹窗未决，先不恢复 */
+    if (self.hotkeysSuspended) {
+        bs_hotkeys_register_all(self.table, self.hotkeyCb,
+                                self.hotkeyCtx, NULL);
+        self.hotkeysSuspended = NO;
+        bs_settings_log(@"hotkey record end global_resumed=1");
+    }
+}
 - (void)recordAction:(int)action chord:(BSChord)chord {
+    char shown_buf[64];
+    bs_chord_format_display(chord, shown_buf, sizeof(shown_buf));
+    NSString *shownStr = [NSString stringWithUTF8String:shown_buf];
+    const char *shown = shownStr.UTF8String;
+    bs_settings_log([NSString stringWithFormat:
+        @"hotkey record chord action=%d chord=%s", action, shown]);
     BSHotkeyTable old = *self.table;
     int rc = bs_hotkey_set(self.table, action, chord);
-    if (rc != 0) {
-        [self refreshTitles];
-        NSString *reason;
-        if (rc == 1) {
-            int other = bs_hotkey_find_conflict(self.table, action, chord);
-            reason = [NSString stringWithFormat:
-                      BS_L(@"与「%s」冲突,未修改",
-                           @"Conflicts with \"%s\"; not changed"),
-                      bs_action_name(other)];
-        } else if (rc == 2) {
-            reason = [NSString stringWithFormat:
-                      BS_L(@"与%s冲突,未修改",
-                           @"Conflicts with %s; not changed"),
-                      bs_chord_system_conflict(chord)];
-        } else {
-            reason = [NSString stringWithUTF8String:
-                      bs_chord_validate(chord) ?:
-                      (bs_lang_is_zh() ? "不合法组合"
-                                       : "Invalid combination")];
-        }
-        [self setStatus:action text:reason color:[NSColor systemRedColor]];
+    if (rc == 0) {
+        self.hotkeysSuspended = NO; /* apply 内整表重注册 */
+        if ([self applyTableWithRollback:old action:action])
+            [self setStatus:action text:BS_L(@"已保存", @"Saved")
+                      color:[NSColor systemGreenColor]];
         return;
     }
-    if ([self applyTableWithRollback:old action:action])
-        [self setStatus:action text:BS_L(@"已保存", @"Saved")
-                  color:[NSColor systemGreenColor]];
+    [self refreshTitles];
+    if (rc == 1) {
+        /* 与本工具其他动作冲突：给出路——交换键位或取消，不再死路。 */
+        int other = bs_hotkey_find_conflict(self.table, action, chord);
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = [NSString stringWithFormat:
+            BS_L(@"%s 已被「%s」占用", @"%s is already used by \"%s\""),
+            shown, bs_action_name(other)];
+        alert.informativeText = BS_L(
+            @"交换后两个动作互换键位；取消则保留原键位。",
+            @"Swap exchanges the two hotkeys; Cancel keeps the old ones.");
+        [alert addButtonWithTitle:BS_L(@"交换键位", @"Swap")];
+        [alert addButtonWithTitle:BS_L(@"取消", @"Cancel")];
+        __weak BSHotkeySettingsController *weak_c = self;
+        [alert beginSheetModalForWindow:self.window
+                      completionHandler:^(NSModalResponse r) {
+            BSHotkeySettingsController *c = weak_c;
+            if (!c) return;
+            if (r == NSAlertFirstButtonReturn) {
+                BSHotkeyTable before = *c.table;
+                BSChord tmp = c.table->chords[action];
+                c.table->chords[action] = chord;
+                c.table->chords[other] = tmp;
+                c.hotkeysSuspended = NO;
+                bs_settings_log([NSString stringWithFormat:
+                    @"hotkey conflict resolved swap action=%d other=%d",
+                    action, other]);
+                if ([c applyTableWithRollback:before action:action])
+                    [c setStatus:action
+                            text:BS_L(@"已与对方交换键位", @"Swapped")
+                           color:[NSColor systemGreenColor]];
+            } else {
+                bs_settings_log(@"hotkey conflict swap declined");
+                [c setStatus:action
+                        text:BS_L(@"已取消,保留原键位", @"Cancelled; kept old hotkey")
+                       color:[NSColor secondaryLabelColor]];
+                [c resumeHotkeysIfIdle];
+            }
+        }];
+        return;
+    }
+    if (rc == 2) {
+        /* 系统组合冲突：可强制绑定（系统可能优先），或取消。 */
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = [NSString stringWithFormat:
+            BS_L(@"与%s冲突", @"Conflicts with %s"),
+            bs_chord_system_conflict(chord)];
+        alert.informativeText = BS_L(
+            @"强制绑定后系统快捷键可能优先触发，本工具不一定能收到。建议先在系统设置里禁用该系统组合。",
+            @"If forced, the system shortcut may win and this app may not receive it. Consider disabling it in System Settings first.");
+        [alert addButtonWithTitle:BS_L(@"强制绑定", @"Bind Anyway")];
+        [alert addButtonWithTitle:BS_L(@"取消", @"Cancel")];
+        __weak BSHotkeySettingsController *weak_c = self;
+        [alert beginSheetModalForWindow:self.window
+                      completionHandler:^(NSModalResponse r) {
+            BSHotkeySettingsController *c = weak_c;
+            if (!c) return;
+            if (r == NSAlertFirstButtonReturn) {
+                BSHotkeyTable before = *c.table;
+                c.table->chords[action] = chord;
+                c.hotkeysSuspended = NO;
+                bs_settings_log([NSString stringWithFormat:
+                    @"hotkey conflict resolved force action=%d chord=%s",
+                    action, shown]);
+                if ([c applyTableWithRollback:before action:action])
+                    [c setStatus:action
+                            text:BS_L(@"已强制绑定(系统可能优先)",
+                                      @"Bound anyway (system may win)")
+                           color:[NSColor systemOrangeColor]];
+            } else {
+                bs_settings_log(@"hotkey conflict force declined");
+                [c setStatus:action
+                        text:BS_L(@"已取消,保留原键位", @"Cancelled; kept old hotkey")
+                       color:[NSColor secondaryLabelColor]];
+                [c resumeHotkeysIfIdle];
+            }
+        }];
+        return;
+    }
+    [self setStatus:action
+               text:[NSString stringWithUTF8String:
+                     bs_chord_validate(chord) ?:
+                     (bs_lang_is_zh() ? "不合法组合"
+                                      : "Invalid combination")]
+              color:[NSColor systemRedColor]];
+    [self resumeHotkeysIfIdle];
 }
 
 - (void)toggleUrlActions:(NSButton *)sender {
@@ -2462,6 +2613,21 @@ int bs_settings_esc(void) {
     return 2;
 }
 
+/* 截图触发时隐藏设置窗（2026-12-31 用户报设置开着截图它在最上层）：
+   设置窗普通层级，但会进冻结帧、且 app 激活后压在其他应用上。
+   orderOut 不销毁、不自动恢复（菜单/面板重开即回）；录制中先取消
+   恢复全局热键。操作面板保留旧行为（可截进图），不在此隐藏。 */
+bool bs_settings_hide_for_capture(void) {
+    if (!g_settings || !g_settings.window ||
+        !g_settings.window.isVisible) return false;
+    for (BSHotkeyRecorderButton *b in g_settings.recorders)
+        if (b.recording) [b cancelRecording];
+    [g_settings.window orderOut:nil];
+    bs_settings_log(@"settings hidden for capture (not restored)");
+    bs_esc_state_changed();
+    return true;
+}
+
 void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
                              void *hotkey_ctx,
                              BSHotkeyChangeCallback on_change,
@@ -2491,6 +2657,10 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
                     backing:NSBackingStoreBuffered
                       defer:NO];
     window.title = BS_L(@"BloodSnap 设置", @"BloodSnap Settings");
+    /* 设置窗永不进截图（2026-12-31 用户报截图时它在最上层）：
+       触发时 orderOut 隐藏 + 抓屏过滤排除双保险，防窗口服务
+       isOnScreen 竞态把隐藏中的设置窗留在冻结帧。面板不标。 */
+    bs_transient_mark(window, @"settings");
     window.delegate = c;
     window.releasedWhenClosed = NO;
     /* 固定尺寸：内容按 560 宽排版，防真窗被 resize 后内容挤出/留白。 */
@@ -2530,8 +2700,8 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
     bs_settings_section(BS_L(@"快捷键", @"Keyboard Shortcuts"), y, width, content);
     y -= 28;
     NSTextField *hint = [NSTextField labelWithString:
-        BS_L(@"点右侧按钮后按下新组合键即绑定；冲突会提示且不覆盖原键位。",
-             @"Click a button, then press the new combination. Conflicts are reported and the old hotkey is kept.")];
+        BS_L(@"点右侧按钮后按下新组合键即绑定（录制时全局热键暂停）；冲突可交换或强制绑定。",
+             @"Click a button, then press the new combination (global hotkeys pause while recording). Conflicts can be swapped or forced.")];
     hint.frame = NSMakeRect(20, y - 14, width - 40, 32);
     hint.font = [NSFont systemFontOfSize:12];
     hint.textColor = [NSColor secondaryLabelColor];
@@ -2552,6 +2722,11 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
         __weak BSHotkeySettingsController *weak_c = c;
         btn.onRecord = ^(int action, BSChord chord) {
             [weak_c recordAction:action chord:chord];
+        };
+        btn.onBegin = ^(int action) { [weak_c beginRecording:action]; };
+        btn.onCancel = ^(int action) {
+            (void)action;
+            [weak_c resumeHotkeysIfIdle];
         };
         [content addSubview:btn];
         [c.recorders addObject:btn];
@@ -2760,7 +2935,7 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
     y -= 52;
     bs_settings_label(BS_L(@"关于", @"About"), 20, y + 4, 170, content);
     NSTextField *about = bs_settings_label(
-        BS_L(@"BloodSnap 0.3.11 小截图工具", @"BloodSnap 0.3.11 screenshot tool"),
+        BS_L(@"BloodSnap 0.3.12 小截图工具", @"BloodSnap 0.3.12 screenshot tool"),
         198, y + 4, width - 218, content);
     about.font = [NSFont systemFontOfSize:13];
     y -= 36;

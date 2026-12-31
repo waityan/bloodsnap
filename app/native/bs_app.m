@@ -180,6 +180,10 @@ static void bs_dispatch_action_ex(int action, const char *source, int code,
     }
     bs_log_ns([NSString stringWithFormat:@"dispatch action=%d source=%s%@",
                action, source, extra ?: @""]);
+    /* 截图类动作先隐藏设置窗（不进冻结帧、不压最上层）；
+       贴图不抓屏不动。面板保留可截进图旧行为。 */
+    if (action != BS_ACTION_PIN_CLIPBOARD)
+        bs_settings_hide_for_capture();
     /* 框选类动作(框选/OCR/滚动截屏,无 rect 直达)在浮层已开时
        再触发:不静默拒绝,主程序 show_overlay 关闭旧浮层重开。 */
     if (code != 8 && bs_overlay_is_open() &&
@@ -293,6 +297,7 @@ static void bs_system_capture_fire(void) {
         bs_log_ns(@"system capture blocked reason=permission");
         return;
     }
+    bs_settings_hide_for_capture();
     NSString *rectStr = g_system_rect;
     g_system_rect = nil;
     double scale = 2.0;
@@ -1538,7 +1543,7 @@ static void bs_build_panel(void) {
     name.font = [NSFont boldSystemFontOfSize:17];
     name.frame = NSMakeRect(pad + 46, headerY + 20, 150, 22);
     [content addSubview:name];
-    NSTextField *ver = [NSTextField labelWithString:@"0.3.11"];
+    NSTextField *ver = [NSTextField labelWithString:@"0.3.12"];
     ver.font = [NSFont systemFontOfSize:12];
     ver.textColor = [NSColor secondaryLabelColor];
     ver.frame = NSMakeRect(pad + 46, headerY + 2, 150, 16);
@@ -1658,7 +1663,7 @@ int bs_app_init(void) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         bs_log_ns([NSString stringWithFormat:
-            @"BloodSnap 0.3.11 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
+            @"BloodSnap 0.3.12 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
         bs_log_ns([NSString stringWithFormat:@"launch args=%@ pid=%d",
             [[NSProcessInfo processInfo].arguments
                 componentsJoinedByString:@" "],
