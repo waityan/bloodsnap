@@ -57,6 +57,9 @@ const AnnItem *ann_doc_item(const AnnDoc *d, int i);
 /* 添加一件标注(深拷贝入文档)。NUMBER 的 number 字段忽略, 自动取
  * 现有序号数+1。添加后清空 redo 栈。返回新件下标, 失败 -1。 */
 int ann_doc_add(AnnDoc *d, const AnnItem *it);
+/* 批量添加 n 件为一条撤销命令（自动脱敏整批一次撤销/重做）。
+   返回首件下标, 失败 -1（失败时文档不变）。 */
+int ann_doc_add_batch(AnnDoc *d, const AnnItem *items, int n);
 /* 删除第 i 件; 序号件删除后其余序号按文档顺序重排为 1..k。 */
 int ann_doc_delete(AnnDoc *d, int i);
 /* 替换第 i 件(深拷贝; 文字编辑/移动/改色/改字号共用), 可撤销/重做。
@@ -93,6 +96,22 @@ extern const int ANN_WIDTHS_COUNT;
 /* 工具默认参数填充(颜色红/线宽3/字号28/马赛克块12/高亮宽18半透明黄) */
 void ann_item_defaults(AnnItem *it, AnnTool tool);
 void ann_item_free_contents(AnnItem *it); /* 释放 pts/text 并置空 */
+
+/* ---- 自动脱敏敏感串扫描（借鉴批B, 2026-12-31）----
+ * 纯本地字符串扫描, 无网络/文件副作用。输入一行 OCR 文本(UTF-8),
+ * 输出命中字节区间 [start,end)。防误伤: 银行卡 Luhn+首位 3-6,
+ * 身份证 GB11643 校验位+出生日期合法, 手机号 1[3-9] 号段,
+ * IP 四段 0-255 且无前导零, 普通数字串(订单号/金额/日期)不命中。
+ * 重叠命中按优先级消解(身份证>API key>邮箱>银行卡>手机号>IP)。 */
+typedef enum {
+    ANN_SENS_EMAIL = 0, ANN_SENS_CARD, ANN_SENS_IP,
+    ANN_SENS_APIKEY, ANN_SENS_PHONE, ANN_SENS_IDCARD,
+    ANN_SENS_COUNT
+} AnnSensKind;
+typedef struct { int kind; int start; int end; } AnnSensHit;
+/* 返回命中数(写入 out 至多 cap 件, 按 start 升序)。 */
+int ann_sens_scan(const char *utf8, AnnSensHit *out, int cap);
+const char *ann_sens_kind_name(int kind); /* email/card/ip/apikey/phone/idcard */
 
 /* PNG 写出(zlib), 成功 1。证据图与保存文件共用。 */
 int ann_write_png(const char *path, const AnnImage *img);

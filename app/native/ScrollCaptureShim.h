@@ -34,6 +34,7 @@ enum {
     SCS_ERR_TIMEOUT = 4,
     SCS_ERR_BUFFER_TOO_SMALL = 5,
     SCS_ERR_EVENT_FAILED = 6,
+    SCS_ERR_IO = 7,
 };
 
 typedef struct SCSContext SCSContext;
@@ -104,3 +105,41 @@ int scs_warp_cursor(double x, double y);
 #endif
 
 #endif
+
+/* ---- Streaming PNG encoder for long captures (2026-12-31) ----
+ * The stitched RGBA image is fed in row segments as the stitcher
+ * drains them; compressed IDAT data spools to a temp file, so peak
+ * memory is one segment + filter/deflate buffers + the final PNG
+ * bytes, never the whole tall RGBA image (1024x26000 RGBA alone is
+ * ~106MB; the old path also held a same-size PNG buffer and an
+ * NSBitmapImageRep copy). Total height is unknown while capturing,
+ * so IHDR starts with a placeholder height that scs_png_finish
+ * patches (with CRC) before any reader sees the file; the spool is
+ * private to this process and deleted on finish/abort.
+ * Filter per row: sampled-score choice among Sub/Up/Paeth.
+ * Alpha is kept (RGBA, color type 6) like the old encoder. */
+typedef struct SCSPngEncoder SCSPngEncoder;
+
+// Begin streaming a width-px-wide PNG. NULL on failure (caller may
+// fall back to resident encoding before draining anything).
+SCSPngEncoder *scs_png_begin(uint32_t width);
+
+// Append rows of RGBA8 (rgba_len must be >= rows * width * 4).
+// Returns SCS_OK or an SCS_ERR_* code; on error the encoder is
+// unusable and should be aborted.
+int scs_png_write_rows(SCSPngEncoder *enc, const uint8_t *rgba,
+                       uint64_t rgba_len, uint32_t rows);
+
+uint64_t scs_png_rows_written(SCSPngEncoder *enc);
+uint64_t scs_png_spool_bytes(SCSPngEncoder *enc);
+
+// Finish: height must equal rows written. Copies the PNG into out
+// (cap bytes); if cap is too small returns SCS_ERR_BUFFER_TOO_SMALL,
+// sets *out_len to the needed size and keeps the encoder alive for
+// a retry. On success the encoder is destroyed and spool deleted.
+int scs_png_finish(SCSPngEncoder *enc, uint32_t height, uint8_t *out,
+                   uint64_t cap, uint32_t *out_len);
+
+// Abort and delete the spool. NULL-safe; do not call after a
+// successful scs_png_finish.
+void scs_png_abort(SCSPngEncoder *enc);

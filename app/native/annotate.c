@@ -40,12 +40,12 @@ static int item_clone(AnnItem *dst,const AnnItem *src){
 }
 
 /* ---- 文档与命令栈 ---- */
-typedef enum { CMD_ADD, CMD_DELETE, CMD_CLEAR, CMD_REPLACE } CmdKind;
+typedef enum { CMD_ADD, CMD_DELETE, CMD_CLEAR, CMD_REPLACE, CMD_ADD_BATCH } CmdKind;
 typedef struct {
     CmdKind kind; int index;
     AnnItem item;               /* ADD/DELETE: 该件副本; REPLACE: 改前副本 */
     AnnItem item2;              /* REPLACE: 改后副本 */
-    AnnItem *cleared; int ncleared; /* CLEAR: 全部件副本 */
+    AnnItem *cleared; int ncleared; /* CLEAR: 全部件副本; ADD_BATCH: 整批副本 */
 } Cmd;
 
 struct AnnDoc {
@@ -132,6 +132,27 @@ int ann_doc_add(AnnDoc *d,const AnnItem *it){
     if(!stack_push(&d->undo,&d->nundo,&d->capundo,&c,1)){ cmd_free(&c); return -1; }
     return d->n-1;
 }
+int ann_doc_add_batch(AnnDoc *d,const AnnItem *items,int n){
+    if(!d||!items||n<=0) return -1;
+    Cmd c; memset(&c,0,sizeof c); c.kind=CMD_ADD_BATCH;
+    c.index=d->n; c.ncleared=n;
+    c.cleared=malloc(sizeof(AnnItem)*n);
+    if(!c.cleared) return -1;
+    for(int i=0;i<n;i++)
+        if(!item_clone(&c.cleared[i],&items[i])){ c.ncleared=i; cmd_free(&c); return -1; }
+    for(int i=0;i<n;i++){
+        if(!doc_insert(d,d->n,&items[i])){
+            /* 回滚已插入部分, 文档恢复原状 */
+            while(d->n>c.index) doc_remove(d,d->n-1);
+            cmd_free(&c); return -1;
+        }
+        c.cleared[i].number=d->items[d->n-1].number;
+    }
+    stack_clear(d->redo,&d->nredo);
+    if(!stack_push(&d->undo,&d->nundo,&d->capundo,&c,1)){ cmd_free(&c); return -1; }
+    return c.index;
+}
+
 int ann_doc_delete(AnnDoc *d,int i){
     if(!d||i<0||i>=d->n) return 0;
     Cmd c; memset(&c,0,sizeof c); c.kind=CMD_DELETE; c.index=i;
@@ -198,6 +219,10 @@ static int apply_inverse(AnnDoc *d,Cmd *c){ /* undo 方向 */
         for(int i=0;i<c->ncleared;i++)
             if(!doc_insert(d,d->n,&c->cleared[i])) return 0;
         return 1;
+    case CMD_ADD_BATCH: /* 整批一次撤销: 自批首下标连删 n 件 */
+        for(int i=0;i<c->ncleared && c->index<d->n;i++)
+            doc_remove(d,c->index);
+        return 1;
     }
     return 0;
 }
@@ -210,6 +235,10 @@ static int apply_forward(AnnDoc *d,Cmd *c){ /* redo 方向 */
     case CMD_CLEAR:
         for(int i=0;i<d->n;i++) ann_item_free_contents(&d->items[i]);
         d->n=0; return 1;
+    case CMD_ADD_BATCH:
+        for(int i=0;i<c->ncleared;i++)
+            if(!doc_insert(d,c->index+i,&c->cleared[i])) return 0;
+        return 1;
     }
     return 0;
 }
@@ -587,6 +616,351 @@ static void draw_item(AnnImage *im,const AnnItem *it){
 void ann_render(const AnnImage *base,const AnnDoc *d,AnnImage *out){
     memcpy(out->px,base->px,(size_t)base->w*base->h*4);
     for(int i=0;i<d->n;i++) draw_item(out,&d->items[i]);
+}
+
+/* ---- 自动脱敏敏感串扫描（借鉴批B）----
+ * 手写扫描器（无正则依赖）: 候选收集 -> 校验位/号段过滤 ->
+ * 重叠按优先级消解。只认整段数字串/分组组合, 不在长数字串内
+ * 滑窗找手机号（订单号内滑窗误伤率太高）。 */
+static int sens_digit(char c){ return c>='0'&&c<='9'; }
+static int sens_alpha(char c){
+    return (c>='A'&&c<='Z')||(c>='a'&&c<='z');
+}
+static int sens_alnum(char c){ return sens_digit(c)||sens_alpha(c); }
+
+typedef struct { AnnSensHit *v; int n, cap; } SensList;
+static void sens_push(SensList *l,int kind,int s,int e){
+    if(e<=s) return;
+    if(l->n>=l->cap){
+        int nc=l->cap?l->cap*2:16;
+        AnnSensHit *nv=realloc(l->v,sizeof(AnnSensHit)*nc);
+        if(!nv) return;
+        l->v=nv; l->cap=nc;
+    }
+    l->v[l->n++]=(AnnSensHit){kind,s,e};
+}
+const char *ann_sens_kind_name(int kind){
+    static const char *names[ANN_SENS_COUNT]={
+        "email","card","ip","apikey","phone","idcard"};
+    return (kind>=0&&kind<ANN_SENS_COUNT)?names[kind]:"?";
+}
+
+/* 邮箱: 以 @ 为锚左右扩张, 容忍 @ 两侧单个空格(OCR 常见) */
+static int sens_local_char(char c){
+    return sens_alnum(c)||c=='.'||c=='_'||c=='%'||c=='+'||c=='-';
+}
+static void sens_scan_email(const char *s,int n,SensList *out){
+    for(int i=0;i<n;i++){
+        if(s[i]!='@') continue;
+        int lend=i;
+        if(lend>1&&s[lend-1]==' '&&sens_local_char(s[lend-2])) lend--;
+        int ls=lend;
+        while(ls>0&&sens_local_char(s[ls-1])) ls--;
+        if(lend-ls<1||lend-ls>64) continue;
+        if(s[ls]=='.'||s[lend-1]=='.') continue;
+        int bad=0;
+        for(int k=ls+1;k<lend;k++)
+            if(s[k]=='.'&&s[k-1]=='.') bad=1;
+        if(bad) continue;
+        if(ls>0&&(sens_local_char(s[ls-1])||s[ls-1]=='@')) continue;
+        int rs=i+1;
+        if(rs<n&&s[rs]==' ') rs++;
+        int re=rs;
+        while(re<n&&(sens_alnum(s[re])||s[re]=='.'||s[re]=='-')) re++;
+        while(re>rs&&(s[re-1]=='.'||s[re-1]=='-')) re--;
+        if(re-rs<4) continue;
+        if(re<n&&(sens_alnum(s[re])||s[re]=='_')) continue;
+        /* 域名标签校验: >=2 段, 末段纯字母 >=2 */
+        int labels=0,label_start=rs,ok=1;
+        for(int k=rs;k<=re;k++){
+            if(k==re||s[k]=='.'){
+                int ll=k-label_start;
+                if(ll<1||ll>63) ok=0;
+                else if(s[label_start]=='-'||s[k-1]=='-') ok=0;
+                else if(k==re){
+                    if(ll<2) ok=0;
+                    for(int j=label_start;j<k;j++)
+                        if(!sens_alpha(s[j])) ok=0;
+                }
+                labels++; label_start=k+1;
+            }
+        }
+        if(ok&&labels>=2) sens_push(out,ANN_SENS_EMAIL,ls,re);
+    }
+}
+
+/* API key 常见形态: 前缀 + 足够长尾串, 前缀前不得粘字母数字 */
+typedef struct {
+    const char *prefix; int charset; /*0 alnum 1 alnum_- 2 大写数字 3 alnum- 4 alnum_*/
+    int min_tail, exact_tail;        /* exact_tail>0 时尾长须恰等 */
+} SensKeyPat;
+static int sens_key_char(int charset,char c){
+    switch(charset){
+    case 0: return sens_alnum(c);
+    case 1: return sens_alnum(c)||c=='_'||c=='-';
+    case 2: return sens_digit(c)||(c>='A'&&c<='Z');
+    case 3: return sens_alnum(c)||c=='-';
+    default: return sens_alnum(c)||c=='_';
+    }
+}
+static void sens_scan_apikey(const char *s,int n,SensList *out){
+    static const SensKeyPat pats[]={
+        {"sk-ant-",1,20,0},{"sk-proj-",1,20,0},{"sk-",1,20,0},
+        {"AKIA",2,16,16},
+        {"ghp_",0,36,0},{"gho_",0,36,0},{"ghu_",0,36,0},
+        {"ghs_",0,36,0},{"ghr_",0,36,0},{"github_pat_",4,22,0},
+        {"glpat-",1,20,0},
+        {"xoxb-",3,10,0},{"xoxp-",3,10,0},{"xoxa-",3,10,0},
+        {"xoxr-",3,10,0},{"xoxs-",3,10,0},
+        {"AIza",1,35,35},{"hf_",0,34,0},
+    };
+    for(unsigned pi=0;pi<sizeof pats/sizeof pats[0];pi++){
+        const SensKeyPat *p=&pats[pi];
+        int pl=(int)strlen(p->prefix);
+        for(int i=0;i+pl<=n;i++){
+            if(strncmp(s+i,p->prefix,pl)!=0) continue;
+            if(i>0&&(sens_alnum(s[i-1])||s[i-1]=='_'||s[i-1]=='-'))
+                continue;
+            int e=i+pl;
+            while(e<n&&sens_key_char(p->charset,s[e])) e++;
+            int te=e;
+            while(te>i+pl&&(s[te-1]=='-'||s[te-1]=='_')) te--;
+            int tail=te-(i+pl);
+            if(p->exact_tail){
+                if(tail!=p->exact_tail) continue;
+            }else if(tail<p->min_tail) continue;
+            if(strcmp(p->prefix,"sk-")==0&&tail<32){
+                /* 短 sk- 尾串须含数字, 防普通连字符词组误伤 */
+                int has_digit=0;
+                for(int k=i+pl;k<te;k++)
+                    if(sens_digit(s[k])) has_digit=1;
+                if(!has_digit) continue;
+            }
+            sens_push(out,ANN_SENS_APIKEY,i,te);
+        }
+    }
+    /* Bearer <token>: 只打码 token 本体 */
+    for(int i=0;i+7<n;i++){
+        if(strncmp(s+i,"Bearer ",7)!=0&&strncmp(s+i,"bearer ",7)!=0)
+            continue;
+        if(i>0&&sens_alpha(s[i-1])) continue;
+        int ts=i+7,e=ts;
+        while(e<n&&(sens_alnum(s[e])||s[e]=='.'||s[e]=='_'||s[e]=='-'))
+            e++;
+        int te=e;
+        while(te>ts&&(s[te-1]=='.'||s[te-1]=='-'||s[te-1]=='_')) te--;
+        if(te-ts<20) continue;
+        int has_digit=0,has_dot=0;
+        for(int k=ts;k<te;k++){
+            if(sens_digit(s[k])) has_digit=1;
+            if(s[k]=='.') has_dot=1;
+        }
+        if(has_digit||has_dot||te-ts>=32)
+            sens_push(out,ANN_SENS_APIKEY,ts,te);
+    }
+}
+
+/* IP: 四段 0-255, 无前导零, 前后不得粘数字/点/字母(防版本号) */
+static void sens_scan_ip(const char *s,int n,SensList *out){
+    for(int i=0;i<n;i++){
+        if(!sens_digit(s[i])) continue;
+        if(i>0&&(sens_alnum(s[i-1])||s[i-1]=='.')) continue;
+        int pos=i,ok=1;
+        for(int part=0;part<4;part++){
+            int ds=pos,val=0,cnt=0;
+            while(pos<n&&sens_digit(s[pos])&&cnt<4){
+                val=val*10+(s[pos]-'0'); pos++; cnt++;
+            }
+            if(cnt<1||cnt>3||val>255) ok=0;
+            if(cnt>1&&s[ds]=='0') ok=0; /* 前导零多为版本号/日期 */
+            if(part<3){
+                if(pos>=n||s[pos]!='.') ok=0;
+                else pos++;
+            }
+            if(!ok) break;
+        }
+        if(!ok) continue;
+        if(pos<n&&sens_digit(s[pos])) continue;
+        if(pos<n&&s[pos]=='.'&&pos+1<n&&sens_digit(s[pos+1])) continue;
+        if(pos<n&&sens_alpha(s[pos])) continue;
+        sens_push(out,ANN_SENS_IP,i,pos);
+        i=pos-1;
+    }
+}
+
+static int sens_luhn(const char *d,int nd){
+    int sum=0;
+    for(int i=0;i<nd;i++){
+        int v=d[nd-1-i]-'0';
+        if(i%2==1){ v*=2; if(v>9) v-=9; }
+        sum+=v;
+    }
+    return sum%10==0;
+}
+static int sens_idcard_ok(const char *d,int nd,char check){
+    /* nd=17 + check 字符(数字或 X); GB11643 校验位 + 出生日期 */
+    static const int w[17]={7,9,10,5,8,4,2,1,6,3,7,9,10,5,8,4,2};
+    static const char map[]="10X98765432";
+    if(nd!=17||d[0]=='0') return 0;
+    int year=(d[6]-'0')*1000+(d[7]-'0')*100+(d[8]-'0')*10+(d[9]-'0');
+    int mon=(d[10]-'0')*10+(d[11]-'0');
+    int day=(d[12]-'0')*10+(d[13]-'0');
+    static const int mdays[12]={31,29,31,30,31,30,31,31,30,31,30,31};
+    if(year<1900||year>2099||mon<1||mon>12) return 0;
+    if(day<1||day>mdays[mon-1]) return 0;
+    if(mon==2&&day==29&&!(year%4==0&&(year%100!=0||year%400==0)))
+        return 0;
+    int sum=0;
+    for(int i=0;i<17;i++) sum+=(d[i]-'0')*w[i];
+    char want=map[sum%11];
+    if(check=='x') check='X';
+    return check==want;
+}
+/* 对一段纯数字 d[0..nd) 判定, 命中入候选。
+   groups/gsizes: 分隔分组(无分隔时 ngroups=1); plus: 前缀 '+' */
+static void sens_eval_digits(const char *d,int nd,int start,int end,
+                             const int *gsizes,int ngroups,int plus,
+                             char idcheck,SensList *out){
+    int has_sep=ngroups>1;
+    /* 身份证: 18 位(末位可 X) */
+    if(idcheck){
+        if(sens_idcard_ok(d,nd,idcheck))
+            sens_push(out,ANN_SENS_IDCARD,start,end);
+        return;
+    }
+    if(nd==18&&sens_idcard_ok(d,17,d[17])){
+        sens_push(out,ANN_SENS_IDCARD,start,end);
+        return;
+    }
+    /* 手机号: 11 位 1[3-9]; 带 86/0086 国别码 */
+    int phone=0;
+    if(nd==11&&d[0]=='1'&&d[1]>='3'&&d[1]<='9'&&!plus){
+        if(!has_sep) phone=1;
+        else if(ngroups==3&&gsizes[0]==3&&gsizes[1]==4&&gsizes[2]==4)
+            phone=1;
+    }else if(nd==13&&d[0]=='8'&&d[1]=='6'&&d[2]=='1'&&
+             d[3]>='3'&&d[3]<='9'){
+        if(!has_sep) phone=1;
+        else if(ngroups==4&&gsizes[0]==2&&gsizes[1]==3&&
+                gsizes[2]==4&&gsizes[3]==4) phone=1;
+    }else if(nd==15&&strncmp(d,"00861",5)==0&&d[5]>='3'&&d[5]<='9'){
+        if(!has_sep) phone=1;
+        else if(ngroups==4&&gsizes[0]==4&&gsizes[1]==3&&
+                gsizes[2]==4&&gsizes[3]==4) phone=1;
+    }
+    if(phone){
+        sens_push(out,ANN_SENS_PHONE,start,end);
+        return;
+    }
+    /* 银行卡: 13-19 位, 首位 3-6, Luhn 过, 非全同数字;
+       有分隔时每组 3-6 位(4-4-4-4 / 4-6-5 等真实分组) */
+    if(nd>=13&&nd<=19&&d[0]>='3'&&d[0]<='6'&&sens_luhn(d,nd)){
+        int same=1;
+        for(int i=1;i<nd;i++) if(d[i]!=d[0]) same=0;
+        int groups_ok=1;
+        if(has_sep)
+            for(int g=0;g<ngroups;g++){
+                int lo=(g==ngroups-1)?2:3; /* 19 位卡末组可 2 位 */
+                if(gsizes[g]<lo||gsizes[g]>6) groups_ok=0;
+            }
+        if(!same&&groups_ok)
+            sens_push(out,ANN_SENS_CARD,start,end);
+    }
+}
+/* 数字串扫描: 数字 + 单个空格/连字符分隔的分组串。
+   候选 = 任意连续分组组合(整串/单组/子组合), 校验后消重叠。 */
+static void sens_scan_digits(const char *s,int n,SensList *out){
+    int i=0;
+    while(i<n){
+        if(!sens_digit(s[i])){ i++; continue; }
+        int start=i;
+        int gstart[16],gend[16],ng=0;
+        int pos=i;
+        while(pos<n&&sens_digit(s[pos])){
+            int gs=pos;
+            while(pos<n&&sens_digit(s[pos])) pos++;
+            if(ng<16){ gstart[ng]=gs; gend[ng]=pos; ng++; }
+            /* 单分隔符后仍是数字才续串 */
+            if(pos+1<n&&(s[pos]==' '||s[pos]=='-')&&
+               sens_digit(s[pos+1]))
+                pos++;
+            else break;
+        }
+        int end=pos;
+        /* 前后粘字母数字的串是编号 token 的一部分, 不判
+           (CJK 字节 >=0x80 不算粘连, 「电话138…」可命中) */
+        char idcheck=0;
+        int total_digits=0;
+        for(int g=0;g<ng;g++) total_digits+=gend[g]-gstart[g];
+        if(end<n&&(s[end]=='X'||s[end]=='x')&&total_digits==17&&
+           !(end+1<n&&sens_alnum(s[end+1]))){
+            idcheck=s[end];
+            end++;
+        }
+        int glued=(start>0&&sens_alnum(s[start-1]))||
+                  (end<n&&sens_alnum(s[end]));
+        if(!glued&&ng>0){
+            int plus=(start>0&&s[start-1]=='+');
+            for(int a=0;a<ng;a++){
+                char d[32]; int nd=0,gsizes[16];
+                for(int b=a;b<ng;b++){
+                    gsizes[b-a]=gend[b]-gstart[b];
+                    for(int k=gstart[b];k<gend[b]&&nd<31;k++)
+                        d[nd++]=s[k];
+                    if(nd>19&&!(a==0&&b==ng-1&&idcheck)) {
+                        /* 超长组合只可能身份证带 X, 其余跳过但
+                           更长组合只会更长, 可 break */
+                        if(nd>19) break;
+                    }
+                    int cs=gstart[a],ce=gend[b];
+                    char chk=(a==0&&b==ng-1)?idcheck:0;
+                    if(chk) ce=end;
+                    int cplus=plus&&a==0;
+                    if(cplus) cs=start-1;
+                    sens_eval_digits(d,nd,cs,ce,gsizes,b-a+1,
+                                     cplus,chk,out);
+                }
+            }
+        }
+        i=end>i?end:i+1;
+    }
+}
+
+static int sens_priority(int kind){
+    switch(kind){
+    case ANN_SENS_IDCARD: return 0;
+    case ANN_SENS_APIKEY: return 1;
+    case ANN_SENS_EMAIL: return 2;
+    case ANN_SENS_CARD: return 3;
+    case ANN_SENS_PHONE: return 4;
+    default: return 5;
+    }
+}
+static int sens_cmp(const void *pa,const void *pb){
+    const AnnSensHit *a=pa,*b=pb;
+    if(a->start!=b->start) return a->start-b->start;
+    int pr=sens_priority(a->kind)-sens_priority(b->kind);
+    if(pr) return pr;
+    return (b->end-b->start)-(a->end-a->start);
+}
+int ann_sens_scan(const char *utf8,AnnSensHit *out,int cap){
+    if(!utf8) return 0;
+    int n=(int)strlen(utf8);
+    SensList cand={0,0,0};
+    sens_scan_email(utf8,n,&cand);
+    sens_scan_apikey(utf8,n,&cand);
+    sens_scan_ip(utf8,n,&cand);
+    sens_scan_digits(utf8,n,&cand);
+    if(cand.n>1) qsort(cand.v,cand.n,sizeof(AnnSensHit),sens_cmp);
+    int accepted=0,last_end=-1;
+    for(int i=0;i<cand.n;i++){
+        if(cand.v[i].start<last_end) continue; /* 与已接受重叠 */
+        if(out&&accepted<cap) out[accepted]=cand.v[i];
+        accepted++;
+        last_end=cand.v[i].end;
+    }
+    free(cand.v);
+    return accepted;
 }
 
 /* ---- PNG(zlib) ---- */

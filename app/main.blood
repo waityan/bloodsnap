@@ -55,6 +55,11 @@ pub struct ScrollCtx {
     priv raw: u64
 }
 
+@repr(transparent)
+pub struct PngCtx {
+    priv raw: u64
+}
+
 extern service Shim {
     fn permission_status() -> i32 = "scs_permission_status"
     fn create(x: f64, y: f64, w: f64, h: f64) -> Option<ScrollCtx> = "scs_create"
@@ -67,6 +72,14 @@ extern service Shim {
     fn last_posted_delta() -> i32 = "scs_last_posted_delta"
     fn cursor_pos(mut x: f64, mut y: f64) = "scs_cursor_pos"
     fn warp_cursor(x: f64, y: f64) -> i32 = "scs_warp_cursor"
+    // 流式 PNG 编码（ScrollCaptureShim）：分段喂行、压缩落 spool 文件，
+    // finish 回填 IHDR 高度后回读压缩字节；全图 RGBA 不常驻。
+    fn png_begin(width: u32) -> Option<PngCtx> = "scs_png_begin"
+    fn png_write_rows(ctx: PngCtx, rgba: [u8], rows: u32) -> i32 = "scs_png_write_rows"
+    fn png_rows_written(ctx: PngCtx) -> u64 = "scs_png_rows_written"
+    fn png_spool_bytes(ctx: PngCtx) -> u64 = "scs_png_spool_bytes"
+    fn png_finish(ctx: PngCtx, height: u32, mut out: [u8], mut out_len: u32) -> i32 = "scs_png_finish"
+    fn png_abort(ctx: PngCtx) = "scs_png_abort"
 }
 
 fn log_line(text: str) needs { App } {
@@ -296,6 +309,56 @@ fn long_exit(png: [u8], purpose: i64, scale: f64) -> bool
     capture.Capture.bs_png_copy_to_clipboard(png)
 }
 
+// 流式导出：把一段 RGBA 行喂给 PNG 编码器，返回行数，失败返回 -rc。
+fn stream_write(png: PngCtx, chunk: [u8], frame_w: u64) -> i64 needs { Shim } {
+    if chunk.len() == 0 {
+        return 0
+    }
+    let rows = chunk.len() / (frame_w * 4)
+    let rc = Shim.png_write_rows(png, chunk, rows.to_u32())
+    if rc != 0 { -rc.to_i64() } else { rows.to_i64() }
+}
+
+// 断档分隔行（8px 红）一段 RGBA。
+fn separator_chunk(frame_w: u64) -> Vec<u8> {
+    let sep = Vec.filled<u8>(frame_w * 8 * 4, 0)
+    for i in 0..frame_w * 8 {
+        sep[i * 4] = 220
+        sep[i * 4 + 1] = 40
+        sep[i * 4 + 2] = 40
+        sep[i * 4 + 3] = 255
+    }
+    sep
+}
+
+fn long_done_toast(exit_ok: bool, outcome: i64, reason: i64,
+                   width: u64, final_height: u64) needs { App } {
+    let exit_text = if outcome == 2 {
+        t("已保存到保存目录", "Saved to the save folder")
+    } else if outcome == 3 {
+        t("已贴图", "Pinned")
+    } else if outcome == 4 {
+        t("已打开标注窗", "Annotation window opened")
+    } else {
+        t("已复制到剪贴板", "Copied to clipboard")
+    }
+    if !exit_ok {
+        toast(t("滚动截屏完成 ${width}×${final_height}，但出口失败（outcome=${outcome}）", "Scroll capture done ${width}×${final_height}, but output failed (outcome=${outcome})"))
+    } else if reason == 1 {
+        toast(t("已达高度上限 30000px，自动完成 ${width}×${final_height}，${exit_text}", "Height limit 30000px reached, finished ${width}×${final_height}, ${exit_text}"))
+    } else if reason == 3 {
+        toast(t("目标窗口未滚动：已换方向/单位重试 5 次仍无位移，已保留 ${width}×${final_height}，${exit_text}（把鼠标停在目标内容上重试）", "Target window did not scroll after 5 retries; kept ${width}×${final_height}, ${exit_text} (hover the content and retry)"))
+    } else if reason == 4 {
+        toast(t("滚动截屏对齐失败（已自动小步重试 3 次），已保留 ${width}×${final_height}，${exit_text}（减小滚动区域重试）", "Scroll capture alignment failed after 3 retries; kept ${width}×${final_height}, ${exit_text} (try a smaller region)"))
+    } else if reason == 5 {
+        toast(t("滚动截屏已停止，已拼 ${width}×${final_height}，${exit_text}", "Scroll capture stopped, stitched ${width}×${final_height}, ${exit_text}"))
+    } else if reason == 6 {
+        toast(t("滚动截屏抓帧中断，已保留 ${width}×${final_height}，${exit_text}", "Scroll capture interrupted; kept ${width}×${final_height}, ${exit_text}"))
+    } else {
+        toast(t("滚动截屏完成 ${width}×${final_height}，${exit_text}", "Scroll capture done ${width}×${final_height}, ${exit_text}"))
+    }
+}
+
 // 滚动截屏会话：manual_start=true 进跟拍态（框选/热键/面板/菜单/
 // URL mode=manual）；false 为 URL rect 默认自动（无人值守实测）。
 // 高度上限 30000px 自动完成；回车=完成复制，Esc=取消（自动中 Esc
@@ -379,6 +442,22 @@ fn long_capture(display_id: u32, x: f64, y: f64, w: f64, h: f64,
         return
     }
     let r0 = stitcher.push(first, -1)
+    // 流式导出状态：编码器开得起来就分段 drain+编码（峰值内存≈一段
+    // RGBA+压缩 PNG），开不起来才回退旧常驻路径（此时尚未 drain，
+    // 数据无损）。中途写失败置 png_failed，收尾明报不静默丢图。
+    let png_ctx = PngCtx { raw: 0 }
+    let stream_ok = false
+    match Shim.png_begin(frame_w.to_u32()) {
+        Option.Some(c) => {
+            png_ctx = c
+            stream_ok = true
+        }
+        Option.None => {
+            log_line("long_capture stream png begin failed, fallback resident")
+        }
+    }
+    let png_failed = false
+    let rows_written: u64 = 0
     let appended: u64 = frame_h
     let anchor_buf = clone_bytes(first)
     let anchor_sig = row_signatures(first, frame_w, frame_h, ignore_right)
@@ -591,6 +670,17 @@ fn long_capture(display_id: u32, x: f64, y: f64, w: f64, h: f64,
                     if manual_start {
                         App.follow_update(appended.to_i32())
                     }
+                    if stream_ok && !png_failed && stitcher.buffered_rows() >= 512 {
+                        let chunk = stitcher.drain_rows(stitcher.buffered_rows())
+                        let wr = stream_write(png_ctx, chunk, frame_w)
+                        if wr < 0 {
+                            png_failed = true
+                            log_line("long_capture stream write failed rc=${-wr} rows_written=${rows_written}")
+                        } else {
+                            rows_written += wr.to_u64()
+                        }
+                    }
+
                     if appended >= 30000 {
                         outcome = 1
                         reason = 1
@@ -795,8 +885,22 @@ fn long_capture(display_id: u32, x: f64, y: f64, w: f64, h: f64,
                         && segments.len() < 8 {
                         let flushed = stitcher.accept_pending()
                         let seg = move stitcher.finish()
-                        segments.push(seg.pixels)
-                        seg_heights.push(seg.height)
+                        if stream_ok && !png_failed {
+                            // 已 drain 部分早已编码，这里只写尾段+分隔行
+                            let wr = stream_write(png_ctx, seg.pixels, frame_w)
+                            let wr2 = if wr >= 0 {
+                                stream_write(png_ctx, separator_chunk(frame_w), frame_w)
+                            } else { wr }
+                            if wr2 < 0 {
+                                png_failed = true
+                                log_line("long_capture stream segment write failed rc=${-wr2} rows_written=${rows_written}")
+                            } else {
+                                rows_written += wr.to_u64() + wr2.to_u64()
+                            }
+                        } else if !stream_ok {
+                            segments.push(seg.pixels)
+                            seg_heights.push(seg.height)
+                        }
                         seg_total += seg.height + 8
                         stitcher = stitch.make_stitcher(frame_w, frame_h, ignore_right)
                         let rseg = stitcher.push(poll_buf, -1)
@@ -822,6 +926,17 @@ fn long_capture(display_id: u32, x: f64, y: f64, w: f64, h: f64,
                     appended += r.shift
                     anchor_buf = clone_bytes(poll_buf)
                     anchor_sig = sig
+                    if stream_ok && !png_failed && stitcher.buffered_rows() >= 512 {
+                        let chunk = stitcher.drain_rows(stitcher.buffered_rows())
+                        let wr = stream_write(png_ctx, chunk, frame_w)
+                        if wr < 0 {
+                            png_failed = true
+                            log_line("long_capture stream write failed rc=${-wr} rows_written=${rows_written}")
+                        } else {
+                            rows_written += wr.to_u64()
+                        }
+                    }
+
                     prev_est = 0
                     prev_obs = 0
                     warn_streak = 0
@@ -898,7 +1013,10 @@ fn long_capture(display_id: u32, x: f64, y: f64, w: f64, h: f64,
     let restored = App.long_restore()
     Shim.destroy(ctx)
     if outcome == 9 {
-        log_line("long_capture discarded appended=${appended} restored_windows=${restored}")
+        if stream_ok {
+            Shim.png_abort(png_ctx)
+        }
+        log_line("long_capture discarded appended=${appended} restored_windows=${restored} stream_rows=${rows_written}")
         toast(t("已取消滚动截屏", "Scroll capture cancelled"))
         return
     }
@@ -909,6 +1027,50 @@ fn long_capture(display_id: u32, x: f64, y: f64, w: f64, h: f64,
     }
     let final_pixels = done.pixels
     let final_height = done.height
+    if stream_ok {
+        // 流式收尾：写尾段 -> 核行数 -> 回读压缩 PNG（精确大小分配，
+        // 不再预分配全图 RGBA 大小的 png_buf）。
+        if !png_failed {
+            let wr = stream_write(png_ctx, final_pixels, frame_w)
+            if wr < 0 {
+                png_failed = true
+                log_line("long_capture stream tail write failed rc=${-wr} rows_written=${rows_written}")
+            } else {
+                rows_written += wr.to_u64()
+            }
+        }
+        let expected_height = seg_total + done.height
+        let spool = Shim.png_spool_bytes(png_ctx)
+        log_line("long_capture stream done rows_written=${rows_written} expected_height=${expected_height} spool_bytes=${spool} drained_rows=${done.drained_rows} png_failed=${png_failed}")
+        if png_failed || rows_written == 0 || rows_written != expected_height {
+            Shim.png_abort(png_ctx)
+            toast(t("滚动截屏编码 PNG 失败（见日志）", "Scroll capture PNG encoding failed (see log)"))
+            return
+        }
+        final_height = rows_written
+        let probe_buf = Vec.filled<u8>(4, 0)
+        let png_len: u32 = 0
+        let frc = Shim.png_finish(png_ctx, final_height.to_u32(), mut probe_buf, mut png_len)
+        if frc != 5 || png_len == 0 {
+            Shim.png_abort(png_ctx)
+            log_line("long_capture stream finish probe failed rc=${frc} png_len=${png_len}")
+            toast(t("滚动截屏编码 PNG 失败（见日志）", "Scroll capture PNG encoding failed (see log)"))
+            return
+        }
+        let png_buf = Vec.filled<u8>(png_len.to_u64(), 0)
+        let got_len: u32 = 0
+        let frc2 = Shim.png_finish(png_ctx, final_height.to_u32(), mut png_buf, mut got_len)
+        if frc2 != 0 || got_len != png_len {
+            Shim.png_abort(png_ctx)
+            log_line("long_capture stream finish failed rc=${frc2} got=${got_len} want=${png_len}")
+            toast(t("滚动截屏编码 PNG 失败（见日志）", "Scroll capture PNG encoding failed (see log)"))
+            return
+        }
+        log_line("long_capture done size=${done.width}x${final_height} top=${done.top} bottom=${done.bottom} outcome=${outcome} reason=${reason} appended=${appended} restored_windows=${restored} png_bytes=${png_len} streamed=1")
+        let exit_ok = long_exit(png_buf, outcome, scale)
+        long_done_toast(exit_ok, outcome, reason, done.width, final_height)
+        return
+    }
     if segments.len() > 0 {
         // 断档分段拼接：段 + 8px 红色分隔行 + 当前段
         final_height = seg_total + done.height
@@ -952,30 +1114,7 @@ fn long_capture(display_id: u32, x: f64, y: f64, w: f64, h: f64,
     }
     let png = png_buf.slice(0, n)
     let exit_ok = long_exit(png, outcome, scale)
-    let exit_text = if outcome == 2 {
-        t("已保存到保存目录", "Saved to the save folder")
-    } else if outcome == 3 {
-        t("已贴图", "Pinned")
-    } else if outcome == 4 {
-        t("已打开标注窗", "Annotation window opened")
-    } else {
-        t("已复制到剪贴板", "Copied to clipboard")
-    }
-    if !exit_ok {
-        toast(t("滚动截屏完成 ${done.width}×${final_height}，但出口失败（outcome=${outcome}）", "Scroll capture done ${done.width}×${final_height}, but output failed (outcome=${outcome})"))
-    } else if reason == 1 {
-        toast(t("已达高度上限 30000px，自动完成 ${done.width}×${final_height}，${exit_text}", "Height limit 30000px reached, finished ${done.width}×${final_height}, ${exit_text}"))
-    } else if reason == 3 {
-        toast(t("目标窗口未滚动：已换方向/单位重试 5 次仍无位移，已保留 ${done.width}×${final_height}，${exit_text}（把鼠标停在目标内容上重试）", "Target window did not scroll after 5 retries; kept ${done.width}×${final_height}, ${exit_text} (hover the content and retry)"))
-    } else if reason == 4 {
-        toast(t("滚动截屏对齐失败（已自动小步重试 3 次），已保留 ${done.width}×${final_height}，${exit_text}（减小滚动区域重试）", "Scroll capture alignment failed after 3 retries; kept ${done.width}×${final_height}, ${exit_text} (try a smaller region)"))
-    } else if reason == 5 {
-        toast(t("滚动截屏已停止，已拼 ${done.width}×${final_height}，${exit_text}", "Scroll capture stopped, stitched ${done.width}×${final_height}, ${exit_text}"))
-    } else if reason == 6 {
-        toast(t("滚动截屏抓帧中断，已保留 ${done.width}×${final_height}，${exit_text}", "Scroll capture interrupted; kept ${done.width}×${final_height}, ${exit_text}"))
-    } else {
-        toast(t("滚动截屏完成 ${done.width}×${final_height}，${exit_text}", "Scroll capture done ${done.width}×${final_height}, ${exit_text}"))
-    }
+    long_done_toast(exit_ok, outcome, reason, done.width, final_height)
 }
 
 pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
@@ -985,7 +1124,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
             return App.ocr_host().to_u8()
         }
         if args.len() > 0 && args[0] == "--version" {
-            std.sys.Stdio.write_out("BloodSnap 0.3.7 (Blood 0.0.26)\n")?
+            std.sys.Stdio.write_out("BloodSnap 0.3.8 (Blood 0.0.26)\n")?
             return 0
         }
         let registered = App.init()
@@ -1059,7 +1198,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                     let closed = pin.Pin.close_all()
                     toast(t("已关闭 ${closed} 张贴图", "Closed ${closed} pinned images"))
                 } else if a == 8 {
-                    toast(t("BloodSnap 0.3.5 小截图工具：框选/贴图/OCR/标注/滚动截屏，快捷键可在设置里改", "BloodSnap 0.3.5 screenshot tool: region/pin/OCR/annotate/scroll capture; hotkeys in Settings"))
+                    toast(t("BloodSnap 0.3.8 小截图工具：框选/贴图/OCR/标注/滚动截屏，快捷键可在设置里改", "BloodSnap 0.3.8 screenshot tool: region/pin/OCR/annotate/scroll capture; hotkeys in Settings"))
                 }
             } else if code == 2 {
                 // 框选浮层结果 a=BS_OVERLAY_*

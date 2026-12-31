@@ -1,0 +1,151 @@
+# BloodSnap CI(借鉴批A,2026-12-31)
+#
+# 定位:防回归跳闸,不是发布流水线——不签名、不装 /Applications、
+# 不碰 TCC。构建步与 app/build-mac.sh 的编译段同构(blood build+strip),
+# 签名/安装只在本地 Mac 做(固定身份 BloodSnap Signing,CI 无钥匙串)。
+#
+# Blood 工具链钉版 0.0.26:从 anomalyco/blood 官方 release 下归档+
+# SHA256SUMS.txt(与官方 install.sh 同源同法),双重核验 fail-closed:
+# SHA256SUMS 里该归档的哈希必须等于下面钉死的 BLOOD_ARCHIVE_SHA256,
+# 且归档实测哈希必须等于它。钉死值来源:本地 Mac 用官方 install.sh
+# 安装后 toolchain/toolchains/v0.0.26/.archive-sha256(2026-12-31 记录)。
+# 升级工具链时版本号与哈希必须同批改,并本地重跑全部模块测试。
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.26"
+  BLOOD_ARCHIVE_SHA256: "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"
+  # 归档内 blood 直接运行,不走 ~/.blood 自动分发(install.sh 烟测同款)
+  BLOOD_TOOLCHAIN: local
+  BLOOD_TOOLCHAIN_AUTO: "0"
+
+jobs:
+  macos:
+    # macos-15 = Apple Silicon(arm64);Blood 归档只有 macos-arm64,
+    # 且 app LSMinimumSystemVersion=15.0,不要降到 macos-14 以下的
+    # Intel runner。
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Blood toolchain (fail-closed checksum)
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 \
+            -o "$archive" "$base/$archive"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 \
+            -o SHA256SUMS.txt "$base/SHA256SUMS.txt"
+          sums_hash="$(awk -v f="$archive" \
+            '$2 == f || $2 == "*" f { print $1 }' SHA256SUMS.txt)"
+          if [ "$sums_hash" != "$BLOOD_ARCHIVE_SHA256" ]; then
+            echo "::error::SHA256SUMS entry for $archive is '$sums_hash', pinned is $BLOOD_ARCHIVE_SHA256 (release asset replaced or pin stale)"
+            exit 1
+          fi
+          echo "${BLOOD_ARCHIVE_SHA256}  ${archive}" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/blood-toolchain"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood-toolchain"
+          chmod +x "$RUNNER_TEMP/blood-toolchain/blood"
+          "$RUNNER_TEMP/blood-toolchain/blood" --version \
+            | grep -F "blood ${BLOOD_VERSION}"
+          echo "$RUNNER_TEMP/blood-toolchain" >> "$GITHUB_PATH"
+
+      - name: Module tests (capture / annotate / pin / hotkeys / stitch)
+        run: |
+          set -euo pipefail
+          echo "== capture pure-logic =="
+          make -C capture test
+          echo "== annotate (-B: 仓库里有已提交的 test_annotate 二进制,不重编会假绿) =="
+          make -C annotate -B test
+          echo "== pin logic =="
+          clang -std=c11 -Wall -Wextra -O2 -Ipin \
+            -o /tmp/test_pin_logic pin/test_pin_logic.c pin/pin_logic.c -lm
+          /tmp/test_pin_logic
+          echo "== system hotkey scan (真实 CopySymbolicHotKeys,total>0 才过) =="
+          clang -std=c11 -Wall -Wextra -Werror -O2 \
+            -o /tmp/test_hotkeys_system \
+            capture/tests/test_hotkeys_system.c -lm -framework Carbon
+          /tmp/test_hotkeys_system
+          echo "== stitch blood test =="
+          (cd stitch && blood test)
+
+      - name: blood check (app)
+        run: |
+          set -euo pipefail
+          cd app
+          blood check
+
+      - name: Build app binary + size gate (<= 1 MiB)
+        run: |
+          set -euo pipefail
+          cd app
+          blood build bloodsnap.main -o /tmp/BloodSnap-bin
+          strip /tmp/BloodSnap-bin
+          size="$(stat -f %z /tmp/BloodSnap-bin)"
+          echo "BloodSnap binary: ${size} bytes (gate 1048576)"
+          if [ "$size" -gt 1048576 ]; then
+            echo "::error::binary size gate exceeded: ${size} > 1048576 bytes"
+            exit 1
+          fi
+
+      # CI 无 TCC 授权:不 gate evidence_mask/tcc(依赖窗口服务与授权),
+      # gate 三件可判的:进程真跑完并打出 selftest 行、5 个 Carbon 热键
+      # 真注册成功、peak memory footprint 不超跳闸线。
+      # 内存线依据:2026-12-31 本地 Mac 实测 --selftest(证据渲染+OCR
+      # 预热,非空闲内存)max RSS 334MB / peak footprint 243MB,
+      # 门设 384MiB(约 1.58 倍余量)只抓量级回归;空闲 footprint
+      # 仍靠本地 mem-measure.sh 量,CI 不冒充测过。
+      - name: Selftest + memory gate (no TCC in CI)
+        run: |
+          set -uo pipefail
+          mkdir -p /tmp/bloodsnap-evidence
+          ( sleep 60; pkill -x BloodSnap-bin ) &
+          watchdog=$!
+          /usr/bin/time -l /tmp/BloodSnap-bin --selftest /tmp/bloodsnap-evidence \
+            > /tmp/selftest.out 2> /tmp/selftest.time
+          rc=$?
+          kill "$watchdog" 2>/dev/null || true
+          echo "selftest exit=$rc (mask<31 时为 1,CI 不以此判,见上注)"
+          cat /tmp/selftest.out
+          grep -E "maximum resident set size|peak memory footprint" \
+            /tmp/selftest.time || true
+          if ! grep -Eq "selftest registered=5/5" /tmp/selftest.out; then
+            echo "::error::selftest line missing or hotkeys not registered 5/5"
+            exit 1
+          fi
+          peak="$(awk '/peak memory footprint/ { print $1 }' /tmp/selftest.time)"
+          if [ -z "$peak" ]; then
+            echo "::error::no peak memory footprint sample from /usr/bin/time -l"
+            exit 1
+          fi
+          limit=$((384 * 1024 * 1024))
+          echo "selftest peak footprint: ${peak} bytes (gate ${limit})"
+          if [ "$peak" -gt "$limit" ]; then
+            echo "::error::memory gate exceeded: peak footprint ${peak} > ${limit}"
+            exit 1
+          fi
+
+      - name: Upload selftest evidence on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest-evidence
+          path: |
+            /tmp/bloodsnap-evidence
+            /tmp/selftest.out
+            /tmp/selftest.time
+          if-no-files-found: ignore

@@ -10,6 +10,8 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <ServiceManagement/ServiceManagement.h>
+#import <ApplicationServices/ApplicationServices.h>
+#include <mach/mach.h>
 #include "bs_capture.h"
 #include "bs_esc.h"
 #include "bs_i18n.h"
@@ -38,6 +40,60 @@ void bs_mem_relief(const char *reason) {
         bs_shim_log([NSString stringWithFormat:
             @"mem relief reason=%@ returned_bytes=%zu", r, returned]);
     });
+}
+
+/* ================= 空闲 trim（2026-12-31） =================
+   动作收尾的 relief 只在关浮层/设置时跑；长空闲后 malloc 空闲页与
+   冻结帧仍可能挂着 footprint。活动（热键注册/浮层开关/抓图/设置）
+   刷新时间戳；空闲满阈值（默认 60s，BLOODSNAP_IDLE_TRIM_S 可调，
+   自验用）主动释放冻结帧/缓存 + malloc pressure relief，日志记
+   回收字节与活动监视器口径（phys_footprint）前后值。每段空闲只
+   trim 一次，活动后重新计时；浮层开着不 trim。 */
+static NSTimeInterval g_last_activity = 0;
+static NSTimeInterval g_idle_trimmed_for = 0;
+static dispatch_source_t g_idle_timer = NULL;
+static void bs_idle_trim_now(double idle_s);
+
+static double bs_idle_trim_threshold_s(void) {
+    static double threshold = -1;
+    if (threshold < 0) {
+        const char *env = getenv("BLOODSNAP_IDLE_TRIM_S");
+        threshold = env ? atof(env) : 60;
+        if (threshold < 3) threshold = 3;
+    }
+    return threshold;
+}
+
+static void bs_activity_touch(void) {
+    g_last_activity = [NSDate timeIntervalSinceReferenceDate];
+    if (g_idle_timer) return;
+    g_idle_timer = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(
+        g_idle_timer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
+        5 * NSEC_PER_SEC, NSEC_PER_SEC);
+    dispatch_source_set_event_handler(g_idle_timer, ^{
+        double idle = [NSDate timeIntervalSinceReferenceDate]
+            - g_last_activity;
+        if (idle >= bs_idle_trim_threshold_s() &&
+            g_idle_trimmed_for != g_last_activity) {
+            g_idle_trimmed_for = g_last_activity;
+            bs_idle_trim_now(idle);
+        }
+    });
+    dispatch_resume(g_idle_timer);
+    bs_shim_log([NSString stringWithFormat:
+        @"idle trim armed threshold_s=%.0f", bs_idle_trim_threshold_s()]);
+}
+
+/* 活动监视器「内存」列口径：phys_footprint。 */
+static double bs_footprint_mb(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO,
+                  (task_info_t)&info, &count) != KERN_SUCCESS)
+        return -1;
+    return (double)info.phys_footprint / 1048576.0;
 }
 
 /* ================= 快捷键注册(Carbon) ================= */
@@ -81,6 +137,7 @@ static OSStatus bs_hotkey_event_handler(EventHandlerCallRef next,
 int bs_hotkeys_register_all(const BSHotkeyTable *table,
                             BSHotkeyCallback cb, void *ctx,
                             int32_t *status_out) {
+    bs_activity_touch();
     bs_hotkeys_unregister_all();
     g_hotkey_cb = cb;
     g_hotkey_ctx = ctx;
@@ -485,6 +542,32 @@ void bs_frozen_release(const char *reason) {
     g_frozen_keep_for_product = NO;
 }
 
+static void bs_idle_trim_now(double idle_s) {
+    if (bs_overlay_is_open()) {
+        bs_shim_log(@"idle trim skipped reason=overlay_open");
+        return;
+    }
+    double before = bs_footprint_mb();
+    double frozen_mb = bs_frozen_mb(g_frozen_image);
+    BOOL had_frozen = g_frozen_image != NULL || g_frozen_pending;
+    if (had_frozen) bs_frozen_release("idle-trim");
+    /* 同步 relief：日志里的 returned 与 footprint 后值同口径对照。 */
+    size_t returned = malloc_zone_pressure_relief(NULL, 0);
+    double after = bs_footprint_mb();
+    bs_shim_log([NSString stringWithFormat:
+        @"idle trim idle_s=%.0f footprint_before_mb=%.1f "
+        @"footprint_after_mb=%.1f relief_returned_bytes=%zu "
+        @"frozen_released=%d frozen_mb=%.1f",
+        idle_s, before, after, returned, had_frozen, frozen_mb]);
+    /* relief 还页可能异步落账，2s 后再报一口径供活动监视器对照。 */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+                   dispatch_get_main_queue(), ^{
+        bs_shim_log([NSString stringWithFormat:
+            @"idle trim settle footprint_mb=%.1f",
+            bs_footprint_mb()]);
+    });
+}
+
 /* ================= ScreenCaptureKit 抓图 ================= */
 
 typedef void (^BSImageCallback)(CGImageRef image, NSString *error);
@@ -610,6 +693,7 @@ static void bs_capture_rect_png_retry(uint32_t display_id, BSRect rect_points,
 }
 void bs_capture_rect_png(uint32_t display_id, BSRect rect_points, double scale,
                          BSCaptureCallback cb, void *ctx) {
+    bs_activity_touch();
     bs_capture_rect_png_retry(display_id, rect_points, scale, cb, ctx, 20);
 }
 
@@ -624,6 +708,7 @@ static uint32_t bs_display_id_of_screen(NSScreen *screen) {
 }
 
 void bs_capture_fullscreen_png(BSCaptureCallback cb, void *ctx) {
+    bs_activity_touch();
     NSScreen *screen = bs_screen_under_mouse();
     BSRect rect = {0, 0, screen.frame.size.width, screen.frame.size.height};
     bs_capture_display_rect(bs_display_id_of_screen(screen), rect,
@@ -644,8 +729,10 @@ static double g_overlay_scale = 1;
 @interface BSOverlayView : NSView
 @property (nonatomic) BSRect selection;      /* 显示器内点坐标,左上原点 */
 @property (nonatomic) BOOL hasSelection;
-@property (nonatomic) BSRect hoverWindow;    /* 悬停窗口高亮(无选区时) */
+@property (nonatomic) BSRect hoverWindow;    /* 悬停高亮框(无选区时):元素级优先,整窗回退 */
 @property (nonatomic) BOOL hasHoverWindow;
+@property (nonatomic) BOOL hoverIsElement;   /* YES=AX 元素框 NO=整窗框 */
+@property (nonatomic, copy) NSString *hoverRole; /* AX role(元素级时) */
 @property (nonatomic, strong) NSMutableArray<NSButton *> *toolbar;
 /* 贴边吸附:浮层打开时收集目标边(屏幕/可见区/窗口边) */
 - (void)collectSnapTargetsForScreen:(NSScreen *)screen;
@@ -690,6 +777,13 @@ enum { BS_SNAP_SCREEN = 0, BS_SNAP_VISIBLE = 1, BS_SNAP_WINDOW = 2 };
     CALayer *_snapLayers[4];
     NSTextField *_sizeLabel;
     NSTextField *_hintLabel;
+    /* AX 元素悬停节流/缓存:点在已命中元素框内不重复 IPC 查询 */
+    NSTimeInterval _axLastQueryAt;
+    BSPoint _axLastPoint;
+    BSRect _axCachedRect;
+    BOOL _axCachedValid;
+    NSString *_axCachedRole;
+    NSString *_hoverLogKey;
 }
 
 - (BOOL)acceptsFirstResponder { return YES; }
@@ -849,9 +943,13 @@ enum { BS_SNAP_SCREEN = 0, BS_SNAP_VISIBLE = 1, BS_SNAP_WINDOW = 2 };
         for (int i = 1; i < 4; i++) _dimLayers[i].frame = NSZeroRect;
     }
     _hoverLayer.hidden = hasSel || !self.hasHoverWindow;
-    if (!_hoverLayer.hidden)
+    if (!_hoverLayer.hidden) {
         _hoverLayer.frame = NSInsetRect(
             [self viewRectFromDisplay:self.hoverWindow], 1, 1);
+        /* 元素级青绿、整窗蓝:一眼分清当前单击会选什么。 */
+        _hoverLayer.borderColor = (self.hoverIsElement
+            ? [NSColor systemTealColor] : [NSColor systemBlueColor]).CGColor;
+    }
     _borderLayer.hidden = !hasSel;
     if (hasSel) _borderLayer.frame = NSInsetRect(sel, 0.5, 0.5);
     CGFloat xs[3] = {sel.origin.x, sel.origin.x + sel.size.width / 2,
@@ -1061,9 +1159,133 @@ static const char *bs_snap_kind_name(int kind) {
     }
 }
 
-/* 悬停窗口:CGWindowList 前到后,取含鼠标的第一个普通窗口( bounds 无需 TCC) */
+/* ===== 悬停点选分级（2026-12-31）=====
+   无选区悬停:AX 辅助功能取鼠标下元素框（卡片/面板/按钮级）优先,
+   太小（<20x14pt,向上爬父级找合适层）/太大（≈整窗、网页/滚动区
+   等容器角色）/AX 未授权或查询失败一律静默回退整窗高亮,现行为
+   不变。AX 查询走目标 app 元素（非 system-wide）,避免命中自家
+   全屏浮层;不弹授权（只查 AXIsProcessTrusted）。IPC 节流:点在
+   已命中元素框内直接复用,回退结果 80ms/6pt 内不重查;单次查询
+   messaging timeout 80ms 防目标 app 卡住拖慢浮层。命中层级记日志
+   （变化才记）。 */
+static BOOL bs_ax_copy_frame(AXUIElementRef el, CGRect *out) {
+    CFTypeRef pos = NULL, size = NULL;
+    BOOL ok = AXUIElementCopyAttributeValue(
+                  el, kAXPositionAttribute, &pos) == kAXErrorSuccess &&
+              AXUIElementCopyAttributeValue(
+                  el, kAXSizeAttribute, &size) == kAXErrorSuccess &&
+              pos && size &&
+              CFGetTypeID(pos) == AXValueGetTypeID() &&
+              CFGetTypeID(size) == AXValueGetTypeID();
+    if (ok) {
+        CGPoint origin;
+        CGSize sz;
+        ok = AXValueGetValue((AXValueRef)pos, kAXValueTypeCGPoint,
+                             &origin) &&
+             AXValueGetValue((AXValueRef)size, kAXValueTypeCGSize, &sz);
+        if (ok) *out = CGRectMake(origin.x, origin.y, sz.width, sz.height);
+    }
+    if (pos) CFRelease(pos);
+    if (size) CFRelease(size);
+    return ok;
+}
+
+static NSString *bs_ax_copy_role(AXUIElementRef el) {
+    CFTypeRef role = NULL;
+    NSString *out = nil;
+    if (AXUIElementCopyAttributeValue(el, kAXRoleAttribute, &role) ==
+            kAXErrorSuccess &&
+        role && CFGetTypeID(role) == CFStringGetTypeID())
+        out = [(__bridge NSString *)role copy];
+    if (role) CFRelease(role);
+    return out;
+}
+
+/* 在 pid 的 app 内查 cg_point 下元素;命中返回 YES + 框/role,
+   否则 NO + reason（日志用）。window 为整窗框（大小分级基准）。 */
+static BOOL bs_ax_element_at(pid_t pid, CGPoint cg_point, CGRect window,
+                             CGRect *out_rect, NSString **out_role,
+                             NSString **out_reason) {
+    *out_reason = @"ax_error";
+    if (!AXIsProcessTrusted()) {
+        *out_reason = @"ax_untrusted";
+        return NO;
+    }
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    if (!app) return NO;
+    AXUIElementSetMessagingTimeout(app, 0.08f);
+    AXUIElementRef el = NULL;
+    AXError err = AXUIElementCopyElementAtPosition(
+        app, (float)cg_point.x, (float)cg_point.y, &el);
+    CFRelease(app);
+    if (err != kAXErrorSuccess || !el) {
+        *out_reason = [NSString stringWithFormat:@"ax_error_%d", err];
+        if (el) CFRelease(el);
+        return NO;
+    }
+    static NSSet<NSString *> *containerRoles = nil;
+    if (!containerRoles)
+        containerRoles = [NSSet setWithObjects:
+            @"AXWindow", @"AXApplication", @"AXWebArea", @"AXScrollArea",
+            @"AXSplitGroup", @"AXLayoutArea", @"AXDrawer", nil];
+    BOOL found = NO;
+    for (int depth = 0; depth < 8 && el; depth++) {
+        CGRect frame;
+        NSString *role = bs_ax_copy_role(el);
+        if (!bs_ax_copy_frame(el, &frame)) {
+            *out_reason = @"ax_no_frame";
+            break;
+        }
+        BOOL contains = CGRectContainsPoint(
+            CGRectInset(frame, -1, -1), cg_point);
+        BOOL too_small = frame.size.width < 20 || frame.size.height < 14;
+        BOOL too_big =
+            (frame.size.width > window.size.width * 0.97 &&
+             frame.size.height > window.size.height * 0.97) ||
+            frame.size.width * frame.size.height >
+                window.size.width * window.size.height * 0.90 ||
+            frame.size.width > window.size.width + 2 ||
+            frame.size.height > window.size.height + 2;
+        if (!contains) {
+            *out_reason = @"ax_not_contains";
+            break;
+        }
+        if (role && [containerRoles containsObject:role]) {
+            *out_reason = [NSString stringWithFormat:
+                @"ax_container_%@", role];
+            break;
+        }
+        if (too_big) {
+            *out_reason = @"ax_too_big";
+            break;
+        }
+        if (!too_small) {
+            *out_rect = frame;
+            *out_role = role ?: @"AXUnknown";
+            found = YES;
+            break;
+        }
+        /* 太小（图标字形/小文本）:爬父级找卡片/按钮层。 */
+        *out_reason = @"ax_too_small";
+        CFTypeRef parent = NULL;
+        AXError perr = AXUIElementCopyAttributeValue(
+            el, kAXParentAttribute, &parent);
+        CFRelease(el);
+        el = (perr == kAXErrorSuccess && parent &&
+              CFGetTypeID(parent) == AXUIElementGetTypeID())
+            ? (AXUIElementRef)parent : NULL;
+        if (!el && parent) CFRelease(parent);
+    }
+    if (el) CFRelease(el);
+    return found;
+}
+
+/* 悬停窗口:CGWindowList 前到后,取含鼠标的第一个普通窗口( bounds 无需 TCC);
+   在其上叠 AX 元素级高亮（见上）。 */
 - (void)updateHoverWindow:(NSPoint)viewPoint {
     self.hasHoverWindow = NO;
+    self.hoverIsElement = NO;
+    self.hoverRole = nil;
     if (self.hasSelection) return;
     BSPoint dp = [self toDisplayPoint:viewPoint];
     CGRect disp_bounds = CGDisplayBounds(g_overlay_display_id);
@@ -1074,6 +1296,8 @@ static const char *bs_snap_kind_name(int kind) {
         kCGNullWindowID);
     if (!list) return;
     pid_t pid = getpid();
+    CGRect win_bounds = CGRectZero;
+    pid_t owner_pid = 0;
     for (NSDictionary *info in (__bridge NSArray *)list) {
         if ([info[(id)kCGWindowLayer] intValue] != 0) continue;
         if ([info[(id)kCGWindowOwnerPID] intValue] == pid) continue;
@@ -1087,16 +1311,76 @@ static const char *bs_snap_kind_name(int kind) {
         if (bounds.size.width > disp_bounds.size.width * 0.99 &&
             bounds.size.height > disp_bounds.size.height * 0.99) continue;
         if (!CGRectContainsPoint(bounds, cg_point)) continue;
-        self.hoverWindow = (BSRect){
-            bounds.origin.x - disp_bounds.origin.x,
-            bounds.origin.y - disp_bounds.origin.y,
-            bounds.size.width, bounds.size.height};
-        self.hoverWindow = bs_rect_clamp(self.hoverWindow,
-                                         [self displayBounds], 1);
-        self.hasHoverWindow = YES;
+        win_bounds = bounds;
+        owner_pid = [info[(id)kCGWindowOwnerPID] intValue];
         break;
     }
     CFRelease(list);
+    if (owner_pid == 0) return;
+    BSRect window_rect = bs_rect_clamp(
+        (BSRect){win_bounds.origin.x - disp_bounds.origin.x,
+                 win_bounds.origin.y - disp_bounds.origin.y,
+                 win_bounds.size.width, win_bounds.size.height},
+        [self displayBounds], 1);
+    self.hoverWindow = window_rect;
+    self.hasHoverWindow = YES;
+    /* AX 元素级:缓存命中（点仍在元素框内）直接复用;回退结果短时
+       不重查,防 mouseMoved 高频 IPC。 */
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    NSString *reason = nil;
+    if (_axCachedValid &&
+        dp.x >= _axCachedRect.x && dp.x < _axCachedRect.x + _axCachedRect.w &&
+        dp.y >= _axCachedRect.y && dp.y < _axCachedRect.y + _axCachedRect.h) {
+        self.hoverWindow = _axCachedRect;
+        self.hoverIsElement = YES;
+        self.hoverRole = _axCachedRole;
+        reason = @"cached";
+    } else if (now - _axLastQueryAt < 0.08 &&
+               fabs(dp.x - _axLastPoint.x) < 6 &&
+               fabs(dp.y - _axLastPoint.y) < 6) {
+        reason = @"throttled";
+    } else {
+        _axLastQueryAt = now;
+        _axLastPoint = dp;
+        CGRect el_rect;
+        NSString *role = nil;
+        if (bs_ax_element_at(owner_pid, cg_point, win_bounds,
+                             &el_rect, &role, &reason)) {
+            BSRect rect = bs_rect_clamp(
+                (BSRect){el_rect.origin.x - disp_bounds.origin.x,
+                         el_rect.origin.y - disp_bounds.origin.y,
+                         el_rect.size.width, el_rect.size.height},
+                [self displayBounds], 1);
+            if (rect.w >= 8 && rect.h >= 8) {
+                self.hoverWindow = rect;
+                self.hoverIsElement = YES;
+                self.hoverRole = role;
+                _axCachedRect = rect;
+                _axCachedRole = [role copy];
+                _axCachedValid = YES;
+            } else {
+                reason = @"ax_clamped_too_small";
+                _axCachedValid = NO;
+            }
+        } else {
+            _axCachedValid = NO;
+        }
+    }
+    NSString *key = [NSString stringWithFormat:
+        @"%@|%@|%.0f,%.0f|%.0fx%.0f|%@",
+        self.hoverIsElement ? @"element" : @"window",
+        self.hoverRole ?: @"-", self.hoverWindow.x, self.hoverWindow.y,
+        self.hoverWindow.w, self.hoverWindow.h, reason ?: @"-"];
+    if (![key isEqualToString:_hoverLogKey]) {
+        _hoverLogKey = [key copy];
+        bs_shim_log([NSString stringWithFormat:
+            @"hover level=%@ role=%@ rect=%.0f,%.0f %.0fx%.0f "
+            @"window=%.0fx%.0f reason=%@",
+            self.hoverIsElement ? @"element" : @"window",
+            self.hoverRole ?: @"-", self.hoverWindow.x,
+            self.hoverWindow.y, self.hoverWindow.w, self.hoverWindow.h,
+            window_rect.w, window_rect.h, reason ?: @"-"]);
+    }
 }
 
 - (void)mouseMoved:(NSEvent *)event {
@@ -1300,8 +1584,13 @@ static const char *bs_snap_kind_name(int kind) {
 - (void)mouseUp:(NSEvent *)event {
     (void)event;
     if (_dragHandle == -2 && !_dragMoved && self.hasHoverWindow) {
-        self.selection = self.hoverWindow; /* 单击选整窗 */
+        self.selection = self.hoverWindow; /* 单击选元素框/整窗框 */
         self.hasSelection = YES;
+        bs_shim_log([NSString stringWithFormat:
+            @"overlay click select level=%@ role=%@ rect=%.0f,%.0f %.0fx%.0f",
+            self.hoverIsElement ? @"element" : @"window",
+            self.hoverRole ?: @"-", self.selection.x, self.selection.y,
+            self.selection.w, self.selection.h]);
     } else if (self.hasSelection &&
                (self.selection.w < 4 || self.selection.h < 4)) {
         self.hasSelection = NO; /* 太小视为误点 */
@@ -1409,6 +1698,7 @@ bool bs_overlay_has_selection(void) {
    内存优化：contentView 置 nil + close 真释放图层/backing，
    不再只 orderOut 留窗（旧版 IOSurface 43MB 关后不回落）。 */
 void bs_overlay_close(void) {
+    bs_activity_touch();
     if (!g_overlay_panel) return;
     bs_shim_log([NSString stringWithFormat:
         @"overlay closed windowNumber=%ld visible=%d key=%d",
@@ -1446,6 +1736,7 @@ static void bs_overlay_apply_frozen(void) {
 @end
 
 bool bs_overlay_show(BSOverlayCallback cb, void *ctx) {
+    bs_activity_touch();
     /* 已开时再触发=关闭重开新浮层,不静默吞掉。
        根因(2026-12-30 10:55 实证):旧版普通 NSPanel
        hidesOnDeactivate 默认 YES + 合作式激活下
@@ -2364,7 +2655,7 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
     y -= 52;
     bs_settings_label(BS_L(@"关于", @"About"), 20, y + 4, 170, content);
     NSTextField *about = bs_settings_label(
-        BS_L(@"BloodSnap 0.3.7 小截图工具", @"BloodSnap 0.3.7 screenshot tool"),
+        BS_L(@"BloodSnap 0.3.8 小截图工具", @"BloodSnap 0.3.8 screenshot tool"),
         198, y + 4, width - 218, content);
     about.font = [NSFont systemFontOfSize:13];
     y -= 36;

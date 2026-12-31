@@ -126,9 +126,11 @@ static void test_hotkeys(void) {
     CHECK(bs_chord_validate((BSChord){9999, BS_MOD_CMD}) != NULL, "未知键码拒绝");
     CHECK(bs_chord_validate((BSChord){0, 1u << 9}) != NULL, "未知修饰位拒绝");
 
-    /* 系统冲突 */
-    CHECK(bs_chord_system_conflict((BSChord){21, BS_MOD_CMD | BS_MOD_SHIFT}) != NULL, "⌘⇧4 系统冲突");
-    CHECK(bs_chord_system_conflict((BSChord){12, BS_MOD_CTRL | BS_MOD_CMD}) != NULL, "⌃⌘Q 锁屏冲突");
+    /* 系统冲突:只断言与宿主实表无关的应用菜单组合(⌘Q/⌘H 实表不报、
+       永远拦截);⌘⇧4/⌃⌘Q 等 symbolic 组合以 CopySymbolicHotKeys
+       实表为准,宿主禁用即可绑,断言在 test_hotkeys_system 假表里。 */
+    CHECK(bs_chord_system_conflict((BSChord){12, BS_MOD_CMD}) != NULL, "⌘Q 系统冲突");
+    CHECK(bs_chord_system_conflict((BSChord){4, BS_MOD_CMD}) != NULL, "⌘H 系统冲突");
     CHECK(bs_chord_system_conflict((BSChord){0, BS_MOD_CTRL | BS_MOD_OPT}) == NULL, "⌃⌥A 无系统冲突");
 
     /* set:冲突不静默覆盖 */
@@ -136,7 +138,7 @@ static void test_hotkeys(void) {
     int rc = bs_hotkey_set(&t2, BS_ACTION_OCR, t.chords[BS_ACTION_CAPTURE_REGION]);
     CHECK(rc == 1 && bs_chord_equal(t2.chords[BS_ACTION_OCR], t.chords[BS_ACTION_OCR]),
           "内部冲突拒绝且不覆盖");
-    rc = bs_hotkey_set(&t2, BS_ACTION_OCR, (BSChord){21, BS_MOD_CMD | BS_MOD_SHIFT});
+    rc = bs_hotkey_set(&t2, BS_ACTION_OCR, (BSChord){12, BS_MOD_CMD});
     CHECK(rc == 2 && bs_chord_equal(t2.chords[BS_ACTION_OCR], t.chords[BS_ACTION_OCR]),
           "系统冲突拒绝且不覆盖");
     rc = bs_hotkey_set(&t2, BS_ACTION_OCR, (BSChord){0, 0});
@@ -200,7 +202,7 @@ static void test_hotkeys(void) {
     BSHotkeyTable t6;
     bs_hotkeys_defaults(&t6);
     rej = bs_hotkeys_parse(
-        "{\"hotkeys\":{\"ocr\":\"cmd+shift+4\",\"long_capture\":\"f3\","
+        "{\"hotkeys\":{\"ocr\":\"cmd+q\",\"long_capture\":\"f3\","
         "\"pin_clipboard\":\"banana\"}}", &t6);
     CHECK(rej == 2, "坏条目拒绝计数 2");
     CHECK(bs_chord_equal(t6.chords[BS_ACTION_OCR], t.chords[BS_ACTION_OCR]),

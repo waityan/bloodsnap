@@ -18,6 +18,7 @@
 #include <sys/select.h>
 #include <signal.h>
 #include "bs_i18n.h"
+#include "annotate.h"
 
 extern void bs_app_toast(const uint8_t *utf8, size_t len);
 extern void bs_app_log(const uint8_t *utf8, size_t len);
@@ -615,6 +616,305 @@ static int bsocr_recognize_inner(const uint8_t *imageBytes, size_t imageLen,
     }
 }
 
+/* ===== 自动脱敏扫描（借鉴批B, 2026-12-31）=====
+ * 对底图跑 Vision 取行观测, 每行文本过 ann_sens_scan(邮箱/卡号/
+ * IP/API key/手机号/身份证, 带校验位防误伤), 命中子串用
+ * boundingBoxForRange 取精确框(取不到退整行框, 宁多打不漏打)。
+ * 1.0x + 2.0x 两遍合并去重(IoU>0.4)提小字召回。
+ * 语言校正关: 校正会改写 key/邮箱字面形态, 脱敏要原文。
+ * 输出 TSV: kind \t x \t y \t w \t h(底图像素, 左上原点), 每行一命中。
+ * 隐私: 日志只记分类计数与框, 绝不记命中文本; 不落诊断文件。 */
+static int bsocr_redact_pass(CGImageRef image, double origW, double origH,
+                             const uint8_t *px, NSMutableArray *boxes) {
+    VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
+    request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+    request.recognitionLanguages = bsocr_languages();
+    request.usesLanguageCorrection = NO;
+    request.automaticallyDetectsLanguage = NO;
+    request.revision = 2;
+    VNImageRequestHandler *handler =
+        [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+    NSError *error = nil;
+    if (![handler performRequests:@[request] error:&error] || error) {
+        g_bsocr_last_error = [NSString stringWithFormat:
+            @"%@ %ld %@", error.domain ?: @"Vision",
+            (long)error.code, error.localizedDescription ?: @""];
+        bsocr_log([NSString stringWithFormat:
+            @"redact vision error domain=%@ code=%ld",
+            error.domain ?: @"(null)", (long)error.code]);
+        return 2;
+    }
+    /* 收集行观测(像素坐标, 左上原点) */
+    NSMutableArray *segs = [NSMutableArray array];
+    for (VNRecognizedTextObservation *obs in request.results) {
+        VNRecognizedText *cand = [obs topCandidates:1].firstObject;
+        if (!cand || cand.string.length == 0) continue;
+        CGRect bb = obs.boundingBox;
+        [segs addObject:@{
+            @"obs": obs, @"cand": cand, @"line": cand.string,
+            @"x": @(bb.origin.x * origW),
+            @"y": @((1.0 - bb.origin.y - bb.size.height) * origH),
+            @"w": @(bb.size.width * origW),
+            @"h": @(bb.size.height * origH),
+        }];
+    }
+    /* 同行合并: Vision 会把长 token 拆成两个观测
+       (key 尾段单独成行, 2026-12-31 证据图漏尾字根因),
+       垂直重叠 >50% 的观测按 x 序拼成一行再扫描,
+       命中框跨段取并集。 */
+    [segs sortUsingComparator:^NSComparisonResult(NSDictionary *a,
+                                                   NSDictionary *b) {
+        double dy = [a[@"y"] doubleValue] - [b[@"y"] doubleValue];
+        if (fabs(dy) > 4) return dy < 0 ? NSOrderedAscending
+                                        : NSOrderedDescending;
+        double dx = [a[@"x"] doubleValue] - [b[@"x"] doubleValue];
+        return dx < 0 ? NSOrderedAscending
+                      : (dx > 0 ? NSOrderedDescending : NSOrderedSame);
+    }];
+    NSMutableArray *groups = [NSMutableArray array];
+    for (NSDictionary *seg in segs) {
+        double y = [seg[@"y"] doubleValue], h = [seg[@"h"] doubleValue];
+        NSMutableArray *found = nil;
+        for (NSMutableArray *g in groups) {
+            NSDictionary *rep = g.firstObject;
+            double ry = [rep[@"y"] doubleValue];
+            double rh = [rep[@"h"] doubleValue];
+            double overlap = MIN(y + h, ry + rh) - MAX(y, ry);
+            if (overlap > 0.5 * MIN(h, rh)) { found = g; break; }
+        }
+        if (found) [found addObject:seg];
+        else [groups addObject:[NSMutableArray arrayWithObject:seg]];
+    }
+    if (getenv("BSOCR_REDACT_DEBUG")) {
+        for (NSDictionary *seg in segs)
+            bsocr_log([NSString stringWithFormat:
+                @"redact debug seg len=%lu x=%.0f y=%.0f w=%.0f h=%.0f",
+                (unsigned long)[seg[@"line"] length],
+                [seg[@"x"] doubleValue], [seg[@"y"] doubleValue],
+                [seg[@"w"] doubleValue], [seg[@"h"] doubleValue]]);
+    }
+    for (NSMutableArray *group in groups) {
+        [group sortUsingComparator:^NSComparisonResult(NSDictionary *a,
+                                                        NSDictionary *b) {
+            double dx = [a[@"x"] doubleValue] - [b[@"x"] doubleValue];
+            return dx < 0 ? NSOrderedAscending
+                          : (dx > 0 ? NSOrderedDescending : NSOrderedSame);
+        }];
+        NSMutableString *joined = [NSMutableString string];
+        NSMutableArray *segRanges = [NSMutableArray array];
+        for (NSDictionary *seg in group) {
+            if (joined.length) [joined appendString:@" "];
+            NSUInteger start = joined.length;
+            [joined appendString:seg[@"line"]];
+            [segRanges addObject:@[@(start),
+                @([seg[@"line"] length]), seg]];
+        }
+        const char *utf8 = joined.UTF8String;
+        if (!utf8) continue;
+        AnnSensHit hits[64];
+        int nh = ann_sens_scan(utf8, hits, 64);
+        if (nh > 64) nh = 64;
+        for (int i = 0; i < nh; i++) {
+            NSString *pre = [[NSString alloc]
+                initWithBytes:utf8 length:hits[i].start
+                     encoding:NSUTF8StringEncoding];
+            NSString *mid = [[NSString alloc]
+                initWithBytes:utf8 + hits[i].start
+                       length:hits[i].end - hits[i].start
+                     encoding:NSUTF8StringEncoding];
+            if (!pre || !mid) continue;
+            NSRange hit = NSMakeRange(pre.length, mid.length);
+            double ux = 1e18, uy = 1e18, ur = -1e18, ub = -1e18;
+            for (NSArray *sr in segRanges) {
+                NSUInteger ss = [sr[0] unsignedIntegerValue];
+                NSUInteger sl = [sr[1] unsignedIntegerValue];
+                NSDictionary *seg = sr[2];
+                NSUInteger os = MAX(hit.location, ss);
+                NSUInteger oe = MIN(hit.location + hit.length, ss + sl);
+                if (oe <= os) continue;
+                NSRange local = NSMakeRange(os - ss, oe - os);
+                VNRecognizedText *cand = seg[@"cand"];
+                VNRectangleObservation *rect =
+                    [cand boundingBoxForRange:local error:nil];
+                double sx = [seg[@"x"] doubleValue];
+                double sy = [seg[@"y"] doubleValue];
+                double sw = [seg[@"w"] doubleValue];
+                double sh = [seg[@"h"] doubleValue];
+                double bx, by, bw, bh;
+                if (rect) {
+                    CGRect bb = rect.boundingBox;
+                    bx = bb.origin.x * origW;
+                    bw = bb.size.width * origW;
+                    bh = bb.size.height * origH;
+                    by = (1.0 - bb.origin.y - bb.size.height) * origH;
+                    /* 子串框可偏窄: 与字符占比估算取并集, 钳段框内 */
+                    if (sl > 0) {
+                        double estX = sx + sw * local.location / sl;
+                        double estR = sx + sw *
+                            (local.location + local.length) / sl;
+                        double right = MAX(bx + bw, MIN(estR, sx + sw));
+                        bx = MAX(MIN(bx, estX), sx);
+                        bw = right - bx;
+                    }
+                    if (sh > bh) { by = MIN(by, sy); bh = MAX(bh, sh); }
+                } else {
+                    bx = sx; by = sy; bw = sw; bh = sh;
+                }
+                ux = MIN(ux, bx); uy = MIN(uy, by);
+                ur = MAX(ur, bx + bw); ub = MAX(ub, by + bh);
+            }
+            if (ur <= ux || ub <= uy) continue;
+            double x = ux, y = uy, w = ur - ux, h = ub - uy;
+            if (w < 2 || h < 2) continue;
+            /* API key 墨迹延伸: Vision 长 token 候选可截尾
+               (框外尾字漏打, 2026-12-31 证据图), 向右扫同带
+               墨列补齐; 小间隙容忍, 上限 3.5 倍字高防吞后文。
+               背景亮度取框上方一行中位, 深浅底通用。 */
+            if (hits[i].kind == ANN_SENS_APIKEY && px) {
+                int iw = (int)origW, ih = (int)origH;
+                int y0 = MAX(0, (int)(y + h * 0.15));
+                int y1 = MIN(ih - 1, (int)(y + h * 0.85));
+                int bgRow = MAX(0, (int)y - 3);
+                int samples[256], ns = 0;
+                for (int sx = (int)x; sx < x + w && ns < 256; sx += 4) {
+                    const uint8_t *q = px + ((size_t)bgRow * iw + sx) * 4;
+                    samples[ns++] = (q[0] + q[1] + q[2]) / 3;
+                }
+                int bgLum = 255;
+                if (ns) {
+                    for (int a = 0; a < ns; a++)
+                        for (int b = a + 1; b < ns; b++)
+                            if (samples[b] < samples[a]) {
+                                int t = samples[a];
+                                samples[a] = samples[b]; samples[b] = t;
+                            }
+                    bgLum = samples[ns / 2];
+                }
+                int gapAllow = MAX(4, (int)(h * 0.4));
+                int maxExt = (int)(h * 3.5);
+                int right = (int)(x + w), lastInk = right, gap = 0;
+                for (int cx = right + 1;
+                     cx < iw && cx <= right + maxExt; cx++) {
+                    BOOL ink = NO;
+                    for (int cy = y0; cy <= y1 && !ink; cy++) {
+                        const uint8_t *q =
+                            px + ((size_t)cy * iw + cx) * 4;
+                        int lum = (q[0] + q[1] + q[2]) / 3;
+                        if (abs(lum - bgLum) > 60) ink = YES;
+                    }
+                    if (ink) { lastInk = cx; gap = 0; }
+                    else if (++gap > gapAllow) break;
+                }
+                if (lastInk > right) w = lastInk + 1 - x;
+            }
+            /* 外扩留边: 框贴字形边缘时笔画可能露头 */
+            double padX = MAX(3.0, h * 0.15), padY = MAX(2.0, h * 0.15);
+            x -= padX; y -= padY; w += padX * 2; h += padY * 2;
+            if (x < 0) { w += x; x = 0; }
+            if (y < 0) { h += y; y = 0; }
+            if (x + w > origW) w = origW - x;
+            if (y + h > origH) h = origH - y;
+            if (w < 2 || h < 2) continue;
+            [boxes addObject:@[@(hits[i].kind), @(x), @(y), @(w), @(h)]];
+        }
+    }
+    return 0;
+}
+static int bsocr_redact_inner(const uint8_t *imageBytes, size_t imageLen,
+                              uint8_t *out, size_t outCap, size_t *outLen) {
+    @autoreleasepool {
+        if (outLen) *outLen = 0;
+        NSData *data = [NSData dataWithBytes:imageBytes length:imageLen];
+        CGImageSourceRef source =
+            CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+        if (!source) return 1;
+        CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, NULL);
+        CFRelease(source);
+        if (!image) return 1;
+        double W = CGImageGetWidth(image), H = CGImageGetHeight(image);
+        /* 原图像素(墨迹延伸用) */
+        uint8_t *px = malloc((size_t)W * H * 4);
+        if (px) {
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGContextRef cg = CGBitmapContextCreate(px, W, H, 8, W * 4,
+                cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+            CGColorSpaceRelease(cs);
+            if (cg) {
+                CGContextDrawImage(cg, CGRectMake(0, 0, W, H), image);
+                CGContextRelease(cg);
+            } else { free(px); px = NULL; }
+        }
+        NSMutableArray *boxes = [NSMutableArray array];
+        int rc = bsocr_redact_pass(image, W, H, px, boxes);
+        if (rc == 0 && W * H <= 16.0 * 1024 * 1024) {
+            CGImageRef scaled = bsocr_resized(image, 2.0);
+            if (scaled) {
+                NSMutableArray *boxes2 = [NSMutableArray array];
+                if (bsocr_redact_pass(scaled, W, H, px, boxes2) == 0)
+                    [boxes addObjectsFromArray:boxes2];
+                CGImageRelease(scaled);
+            }
+        }
+        free(px);
+        CGImageRelease(image);
+        if (rc != 0) return rc;
+        /* 去重合并: 与已保留框 IoU>0.4 视为同一命中(两遍重复),
+           合并为并集框——窄框压掉宽框会漏尾字, 脱敏宁宽不漏 */
+        NSMutableArray *kept = [NSMutableArray array];
+        for (NSArray *b in boxes) {
+            double x = [b[1] doubleValue], y = [b[2] doubleValue];
+            double w = [b[3] doubleValue], h = [b[4] doubleValue];
+            BOOL dup = NO;
+            for (NSUInteger ki = 0; ki < kept.count; ki++) {
+                NSArray *k = kept[ki];
+                double kx = [k[1] doubleValue], ky = [k[2] doubleValue];
+                double kw = [k[3] doubleValue], kh = [k[4] doubleValue];
+                double ix = MAX(0, MIN(x + w, kx + kw) - MAX(x, kx));
+                double iy = MAX(0, MIN(y + h, ky + kh) - MAX(y, ky));
+                double inter = ix * iy;
+                double uni = w * h + kw * kh - inter;
+                if (uni > 0 && inter / uni > 0.4) {
+                    double ux = MIN(x, kx), uy = MIN(y, ky);
+                    double ur = MAX(x + w, kx + kw);
+                    double ub = MAX(y + h, ky + kh);
+                    kept[ki] = @[k[0], @(ux), @(uy),
+                                 @(ur - ux), @(ub - uy)];
+                    dup = YES; break;
+                }
+            }
+            if (!dup) [kept addObject:b];
+        }
+        [kept sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) {
+            double dy = [a[2] doubleValue] - [b[2] doubleValue];
+            if (fabs(dy) > 4) return dy < 0 ? NSOrderedAscending
+                                            : NSOrderedDescending;
+            double dx = [a[1] doubleValue] - [b[1] doubleValue];
+            return dx < 0 ? NSOrderedAscending
+                          : (dx > 0 ? NSOrderedDescending : NSOrderedSame);
+        }];
+        NSMutableString *tsv = [NSMutableString string];
+        int counts[ANN_SENS_COUNT] = {0};
+        for (NSArray *b in kept) {
+            int kind = [b[0] intValue];
+            if (kind >= 0 && kind < ANN_SENS_COUNT) counts[kind]++;
+            [tsv appendFormat:@"%s\t%d\t%d\t%d\t%d\n",
+                ann_sens_kind_name(kind),
+                (int)lround([b[1] doubleValue]),
+                (int)lround([b[2] doubleValue]),
+                (int)lround([b[3] doubleValue]),
+                (int)lround([b[4] doubleValue])];
+        }
+        bsocr_log([NSString stringWithFormat:
+            @"redact scan image=%.0fx%.0f hits=%lu email=%d card=%d "
+            @"ip=%d apikey=%d phone=%d idcard=%d",
+            W, H, (unsigned long)kept.count, counts[ANN_SENS_EMAIL],
+            counts[ANN_SENS_CARD], counts[ANN_SENS_IP],
+            counts[ANN_SENS_APIKEY], counts[ANN_SENS_PHONE],
+            counts[ANN_SENS_IDCARD]]);
+        return bsocr_write_out(tsv, out, outCap, outLen);
+    }
+}
+
 static CGImageRef bsocr_make_warmup_image(void) {
     NSString *text = @"OCRSnap 保温 0123456789 abcdef";
     NSString *fontName = [NSFont fontWithName:@"PingFang SC" size:26] ? @"PingFang SC" : @"Helvetica";
@@ -887,6 +1187,18 @@ int bsocr_host_main(void) {
                 [resp appendBytes:e length:strlen(e)];
             }
             free(out);
+        } else if (cmd == 'D') {
+            uint8_t *out = malloc(262144);
+            size_t outLen = 0;
+            int32_t rc = bsocr_redact_inner(payload.bytes, len,
+                out, 262144, &outLen);
+            [resp appendBytes:&rc length:4];
+            if (rc == 0 && outLen) [resp appendBytes:out length:outLen];
+            if (rc != 0 && g_bsocr_last_error) {
+                const char *e = g_bsocr_last_error.UTF8String;
+                [resp appendBytes:e length:strlen(e)];
+            }
+            free(out);
         } else break;
         uint32_t rlen = (uint32_t)resp.length;
         if (!bsocr_write_full(1, &rlen, 4) ||
@@ -999,6 +1311,63 @@ static int bsocr_warm_via_host(void) {
     [g_bsocr_host_lock unlock];
     if (!resp || resp.length < 4) return -1;
     int32_t rc; memcpy(&rc, resp.bytes, 4);
+    return rc;
+}
+
+/* 自动脱敏扫描入口: 子进程命令 D 优先(引擎坏死隔离同 OCR),
+   子进程不可用回退进程内。rc: 0 ok(可 0 命中) 1 图无效
+   2 Vision 错误 3 输出缓冲不足。 */
+static int bsocr_redact_via_host(const uint8_t *imageBytes,
+                    size_t imageLen, uint8_t *out, size_t outCap,
+                    size_t *outLen) {
+    if (!g_bsocr_host_lock) g_bsocr_host_lock = [[NSLock alloc] init];
+    NSData *payload = [NSData dataWithBytes:imageBytes length:imageLen];
+    for (int attempt = 0; attempt < 2; attempt++) {
+        [g_bsocr_host_lock lock];
+        NSData *resp = bsocr_host_roundtrip('D', payload, 90);
+        if (!resp) bsocr_host_kill(@"redact roundtrip failed");
+        [g_bsocr_host_lock unlock];
+        if (!resp || resp.length < 4) {
+            bsocr_log([NSString stringWithFormat:
+                @"redact host roundtrip failed attempt=%d", attempt]);
+            continue;
+        }
+        int32_t rc; memcpy(&rc, resp.bytes, 4);
+        size_t bodyLen = resp.length - 4;
+        if (rc == 2 && attempt == 0) {
+            /* host 内 Vision 坏死: 杀掉重生再试一次 */
+            bsocr_log(@"redact host vision error, respawn and retry");
+            [g_bsocr_host_lock lock];
+            bsocr_host_kill(@"redact vision error");
+            [g_bsocr_host_lock unlock];
+            continue;
+        }
+        if (rc == 0) {
+            if (bodyLen > outCap) return 3;
+            if (bodyLen) memcpy(out, (const uint8_t *)resp.bytes + 4, bodyLen);
+            if (outLen) *outLen = bodyLen;
+        } else if (bodyLen) {
+            g_bsocr_last_error = [[NSString alloc]
+                initWithBytes:(const uint8_t *)resp.bytes + 4
+                       length:bodyLen encoding:NSUTF8StringEncoding];
+        }
+        return rc;
+    }
+    return -1;
+}
+int bsocr_redact_scan(const uint8_t *imageBytes, size_t imageLen,
+                      uint8_t *out, size_t outCap, size_t *outLen) {
+    NSDate *t0 = [NSDate date];
+    int rc = bsocr_redact_via_host(imageBytes, imageLen, out, outCap, outLen);
+    if (rc < 0) {
+        bsocr_log(@"redact host unavailable, in-process fallback");
+        rc = bsocr_redact_inner(imageBytes, imageLen, out, outCap, outLen);
+    }
+    bsocr_log([NSString stringWithFormat:
+        @"redact done rc=%d ms=%.0f error=%@", rc,
+        -[t0 timeIntervalSinceNow] * 1000,
+        rc == 0 ? @"" : (g_bsocr_last_error ?: @"")]);
+    bs_mem_relief("redact-done");
     return rc;
 }
 

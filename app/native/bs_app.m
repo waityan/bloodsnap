@@ -5,6 +5,7 @@
  * --selftest 不触发 TCC 弹窗。
  */
 #import <AppKit/AppKit.h>
+#import <CoreText/CoreText.h>
 #import <Carbon/Carbon.h>
 #import <ApplicationServices/ApplicationServices.h>
 #include "bs_app.h"
@@ -1264,7 +1265,7 @@ static void bs_build_panel(void) {
     name.font = [NSFont boldSystemFontOfSize:17];
     name.frame = NSMakeRect(pad + 46, headerY + 20, 150, 22);
     [content addSubview:name];
-    NSTextField *ver = [NSTextField labelWithString:@"0.3.7"];
+    NSTextField *ver = [NSTextField labelWithString:@"0.3.8"];
     ver.font = [NSFont systemFontOfSize:12];
     ver.textColor = [NSColor secondaryLabelColor];
     ver.frame = NSMakeRect(pad + 46, headerY + 2, 150, 16);
@@ -1384,7 +1385,7 @@ int bs_app_init(void) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         bs_log_ns([NSString stringWithFormat:
-            @"BloodSnap 0.3.7 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
+            @"BloodSnap 0.3.8 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
         bs_log_ns([NSString stringWithFormat:@"launch args=%@ pid=%d",
             [[NSProcessInfo processInfo].arguments
                 componentsJoinedByString:@" "],
@@ -2064,6 +2065,9 @@ uint64_t bs_app_png_from_rgba(const uint8_t *px, uint64_t px_len, int32_t w,
     }
 }
 
+extern int bsocr_redact_scan(const uint8_t *imageBytes, size_t imageLen,
+                             uint8_t *out, size_t outCap, size_t *outLen);
+
 /* ================= 标注窗 =================
  * 工具栏：8 工具 + 10 色板 + 5 线宽 + 撤销/重做 + 完成复制/保存/贴图/取消。
  * 画布：底图 RGBA + AnnDoc，预览与导出同走 ann_render + 中文 shim。
@@ -2077,6 +2081,7 @@ uint64_t bs_app_png_from_rgba(const uint8_t *px, uint64_t px_len, int32_t w,
 @property (nonatomic, strong) NSMutableArray<NSButton *> *colorButtons;
 @property (nonatomic, strong) NSButton *undoBtn;
 @property (nonatomic, strong) NSButton *redoBtn;
+@property (nonatomic, strong) NSButton *redactBtn;
 @property (nonatomic, strong) NSTextField *textField;
 - (instancetype)initWithPNG:(NSData *)png scale:(double)scale;
 - (void)show;
@@ -2092,6 +2097,7 @@ uint64_t bs_app_png_from_rgba(const uint8_t *px, uint64_t px_len, int32_t w,
 - (void)evidenceUndoRectEllipse;
 - (void)evidenceNewTextViaClick;
 - (void)evidenceCommitTextEdit;
+- (NSString *)evidenceAutoRedact;
 - (void)canvasMouseDragged:(NSPoint)imgPt shift:(BOOL)shift;
 - (void)canvasMouseUp:(NSPoint)imgPt shift:(BOOL)shift;
 - (void)drawPreviewInView:(NSView *)view;
@@ -2118,6 +2124,9 @@ static BSAnnotateController *g_annotate = nil;
     NSMutableArray<NSButton *> *_fillButtons;
     NSPoint _dragStartImg, _dragCurImg;
     int _selectedText;      /* 选中文字件下标, -1 无 */
+    int _selectedMosaic;    /* 选中马赛克件下标(单击选中/Delete 删), -1 无 */
+    int _mosaicCandidate;   /* mouseDown 命中的马赛克件, 无拖拽松手才选中 */
+    BOOL _redacting;        /* 自动脱敏扫描进行中, 防重复点击 */
     int _editingIndex;      /* 编辑中文字件下标, -1 新建/无 */
     int _moveIndex;         /* 拖动中文字件下标, -1 无 */
     NSPoint _moveOffset;    /* 抓取点相对文字左上偏移(图 px) */
@@ -2135,6 +2144,7 @@ static BSAnnotateController *g_annotate = nil;
     _scale = scale > 0 ? scale : 1;
     _tool = ANN_RECT;
     _selectedText = -1; _editingIndex = -1; _moveIndex = -1;
+    _selectedMosaic = -1; _mosaicCandidate = -1;
     /* 标注默认（设置窗标注组）：颜色/线宽/描边填充，打开时初始化 */
     {
         int ci = 0, wi = 1; bool filled = false;
@@ -2292,6 +2302,14 @@ static BSAnnotateController *g_annotate = nil;
     x += 56;
     _redoBtn = [self barButton:BS_L(@"重做", @"Redo") x:x y:10 w:52
                         action:@selector(doRedo:) tag:0 parent:bar];
+    x += 60;
+    /* 自动脱敏（借鉴批B）: OCR 扫底图敏感串, 整批加马赛克 */
+    _redactBtn = [self barButton:BS_L(@"自动脱敏", @"Auto Redact")
+        x:x y:10 w:(bs_lang_is_zh() ? 76 : 104)
+        action:@selector(doAutoRedact:) tag:0 parent:bar];
+    _redactBtn.toolTip = BS_L(
+        @"本地 OCR 扫描邮箱/卡号/IP/API key/手机号/身份证并打马赛克，不外发",
+        @"Local OCR scan for email/card/IP/API key/phone/ID and mosaic them; nothing leaves this Mac");
     /* exits right-aligned */
     NSArray<NSString *> *exits = @[BS_L(@"取消", @"Cancel"),
         BS_L(@"贴图", @"Pin"), BS_L(@"保存", @"Save"),
@@ -2381,9 +2399,145 @@ static BSAnnotateController *g_annotate = nil;
     _redoBtn.enabled = ann_can_redo(_doc) != 0;
 }
 - (void)doUndo:(id)sender { (void)sender; _selectedText = -1;
+    _selectedMosaic = -1;
     ann_undo(_doc); [self refreshImage]; }
 - (void)doRedo:(id)sender { (void)sender; _selectedText = -1;
+    _selectedMosaic = -1;
     ann_redo(_doc); [self refreshImage]; }
+
+/* ---- 自动脱敏（借鉴批B）----
+ * 底图 PNG -> bsocr_redact_scan(子进程 Vision + 敏感串扫描) ->
+ * TSV 命中框 -> 整批 ANN_MOSAIC 入文档(一条撤销命令)。
+ * 全程本地; 日志/toast 只报分类计数, 不记命中文本。 */
+- (int)applyRedactTSV:(NSString *)tsv counts:(int *)counts
+              skipped:(int *)skipped {
+    for (int i = 0; i < ANN_SENS_COUNT; i++) counts[i] = 0;
+    *skipped = 0;
+    NSArray<NSString *> *lines =
+        [tsv componentsSeparatedByString:@"\n"];
+    AnnItem *items = malloc(sizeof(AnnItem) * MAX(lines.count, 1));
+    int n = 0;
+    for (NSString *line in lines) {
+        NSArray<NSString *> *f =
+            [line componentsSeparatedByString:@"\t"];
+        if (f.count != 5) continue;
+        int kind = -1;
+        for (int i = 0; i < ANN_SENS_COUNT; i++)
+            if ([f[0] isEqualToString:
+                    [NSString stringWithUTF8String:
+                        ann_sens_kind_name(i)]]) kind = i;
+        if (kind < 0) continue;
+        float x = [f[1] floatValue], y = [f[2] floatValue];
+        float w = [f[3] floatValue], h = [f[4] floatValue];
+        if (w < 2 || h < 2) continue;
+        /* 已被现有马赛克覆盖的跳过(重复点击不叠层) */
+        BOOL covered = NO;
+        for (int i = 0; i < ann_doc_count(_doc) && !covered; i++) {
+            const AnnItem *it = ann_doc_item(_doc, i);
+            if (!it || it->tool != ANN_MOSAIC) continue;
+            float ix = MAX(0, MIN(x + w, MAX(it->x0, it->x1)) -
+                              MAX(x, MIN(it->x0, it->x1)));
+            float iy = MAX(0, MIN(y + h, MAX(it->y0, it->y1)) -
+                              MAX(y, MIN(it->y0, it->y1)));
+            if (ix * iy > 0.7f * w * h) covered = YES;
+        }
+        if (covered) { (*skipped)++; continue; }
+        AnnItem it; ann_item_defaults(&it, ANN_MOSAIC);
+        it.x0 = x; it.y0 = y; it.x1 = x + w; it.y1 = y + h;
+        /* 块边长随字高: 太小笔画可辨, 太大糊出框外(渲染只在框内) */
+        float blk = MAX(8 * (float)_scale,
+                        MIN(h * 0.6f, 32 * (float)_scale));
+        it.mosaic_block = MAX(2, (int)lroundf(blk));
+        items[n++] = it;
+        counts[kind]++;
+    }
+    int added = 0;
+    if (n > 0 && ann_doc_add_batch(_doc, items, n) >= 0) {
+        added = n;
+        _selectedMosaic = -1;
+        [self refreshImage];
+    } else {
+        for (int i = 0; i < ANN_SENS_COUNT; i++) counts[i] = 0;
+    }
+    free(items);
+    return added;
+}
+- (void)doAutoRedact:(id)sender {
+    (void)sender;
+    if (_redacting || _finished) return;
+    if (_textField) [self commitText:_textField];
+    uint64_t cap = (uint64_t)_base.w * _base.h * 4 + 65536;
+    uint8_t *buf = malloc(cap);
+    uint64_t len = bs_app_png_from_rgba(_base.px,
+        (uint64_t)_base.w * _base.h * 4, _base.w, _base.h, buf, cap);
+    NSData *png = len ? [NSData dataWithBytes:buf length:len] : nil;
+    free(buf);
+    if (!png) return;
+    _redacting = YES;
+    _redactBtn.enabled = NO;
+    bs_log_ns(@"annotate auto-redact start");
+    dispatch_async(dispatch_get_global_queue(
+        QOS_CLASS_USER_INITIATED, 0), ^{
+        uint8_t *out = malloc(262144);
+        size_t outLen = 0;
+        int rc = bsocr_redact_scan(png.bytes, png.length,
+                                   out, 262144, &outLen);
+        NSString *tsv = rc == 0
+            ? [[NSString alloc] initWithBytes:out length:outLen
+                                     encoding:NSUTF8StringEncoding]
+            : nil;
+        free(out);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            _redacting = NO;
+            _redactBtn.enabled = YES;
+            if (_finished) return;
+            if (rc != 0 || !tsv) {
+                NSString *msg = BS_L(
+                    @"自动脱敏失败：OCR 引擎异常，请重试",
+                    @"Auto redact failed: OCR engine error, please retry");
+                bs_app_toast((const uint8_t *)msg.UTF8String,
+                             strlen(msg.UTF8String));
+                bs_log_ns([NSString stringWithFormat:
+                    @"annotate auto-redact failed rc=%d", rc]);
+                return;
+            }
+            int counts[ANN_SENS_COUNT], skipped = 0;
+            int added = [self applyRedactTSV:tsv counts:counts
+                                     skipped:&skipped];
+            bs_log_ns([NSString stringWithFormat:
+                @"annotate auto-redact added=%d skipped=%d email=%d "
+                @"card=%d ip=%d apikey=%d phone=%d idcard=%d",
+                added, skipped, counts[ANN_SENS_EMAIL],
+                counts[ANN_SENS_CARD], counts[ANN_SENS_IP],
+                counts[ANN_SENS_APIKEY], counts[ANN_SENS_PHONE],
+                counts[ANN_SENS_IDCARD]]);
+            NSString *msg;
+            if (added == 0 && skipped == 0) {
+                msg = BS_L(@"未发现敏感信息（邮箱/卡号/IP/API key/手机号/身份证）",
+                           @"No sensitive info found (email/card/IP/API key/phone/ID)");
+            } else if (added == 0) {
+                msg = BS_L(@"敏感区域已全部打码，未重复添加",
+                           @"All sensitive regions already redacted");
+            } else {
+                NSArray<NSString *> *names = @[
+                    BS_L(@"邮箱", @"email"), BS_L(@"银行卡", @"card"),
+                    @"IP", @"API key",
+                    BS_L(@"手机号", @"phone"), BS_L(@"身份证", @"ID")];
+                NSMutableArray<NSString *> *parts = [NSMutableArray array];
+                for (int i = 0; i < ANN_SENS_COUNT; i++)
+                    if (counts[i] > 0)
+                        [parts addObject:[NSString stringWithFormat:
+                            @"%@ %d", names[i], counts[i]]];
+                msg = [NSString stringWithFormat:BS_L(
+                    @"已脱敏 %d 处（%@），可撤销或单击马赛克后 Delete 删除",
+                    @"Redacted %d (%@); undo, or click a mosaic and press Delete"),
+                    added, [parts componentsJoinedByString:@" · "]];
+            }
+            bs_app_toast((const uint8_t *)msg.UTF8String,
+                         strlen(msg.UTF8String));
+        });
+    });
+}
 
 /* render base+doc (+Chinese text shim) into NSImage */
 - (AnnImage)renderedBuffer {
@@ -2462,6 +2616,18 @@ static BSAnnotateController *g_annotate = nil;
     }
     return -1;
 }
+- (int)hitMosaicAt:(NSPoint)imgPt {
+    for (int i = ann_doc_count(_doc) - 1; i >= 0; i--) {
+        const AnnItem *it = ann_doc_item(_doc, i);
+        if (it && it->tool == ANN_MOSAIC &&
+            imgPt.x >= MIN(it->x0, it->x1) &&
+            imgPt.x <= MAX(it->x0, it->x1) &&
+            imgPt.y >= MIN(it->y0, it->y1) &&
+            imgPt.y <= MAX(it->y0, it->y1))
+            return i;
+    }
+    return -1;
+}
 - (void)snapshotItem:(const AnnItem *)it {
     _snapX = it->x0; _snapY = it->y0; _snapFont = it->font_size;
     _snapColor = it->color;
@@ -2485,6 +2651,11 @@ static BSAnnotateController *g_annotate = nil;
         return;
     }
     _selectedText = -1;
+    /* 马赛克单击选中(Delete 删): 仅拖拽类工具, 文字/序号点击
+       语义不变; 真拖拽仍是画新件, 松手无位移才选中 */
+    _mosaicCandidate = (_tool == ANN_TEXT || _tool == ANN_NUMBER)
+        ? -1 : [self hitMosaicAt:imgPt];
+    if (_mosaicCandidate < 0) _selectedMosaic = -1;
     if (_tool == ANN_NUMBER) {
         AnnItem it; ann_item_defaults(&it, ANN_NUMBER);
         it.x0 = imgPt.x; it.y0 = imgPt.y; it.color = _color;
@@ -2538,6 +2709,19 @@ static BSAnnotateController *g_annotate = nil;
     if (!_dragging) return;
     _dragging = NO;
     _dragCurImg = imgPt;
+    if (_mosaicCandidate >= 0 &&
+        fabs(imgPt.x - _dragStartImg.x) < 3 &&
+        fabs(imgPt.y - _dragStartImg.y) < 3) {
+        _selectedMosaic = _mosaicCandidate;
+        _mosaicCandidate = -1;
+        _stroke = nil;
+        bs_log_ns([NSString stringWithFormat:
+            @"annotate mosaic selected idx=%d", _selectedMosaic]);
+        [_canvasView setNeedsDisplay:YES];
+        return;
+    }
+    _mosaicCandidate = -1;
+    _selectedMosaic = -1;
     AnnItem it; ann_item_defaults(&it, (AnnTool)_tool);
     it.color = _color;
     it.width = _widthPt * (float)_scale;
@@ -2573,7 +2757,7 @@ static BSAnnotateController *g_annotate = nil;
     [self refreshImage];
 }
 - (void)drawPreviewInView:(NSView *)view {
-    if (!_dragging && _selectedText < 0) return;
+    if (!_dragging && _selectedText < 0 && _selectedMosaic < 0) return;
     double iw = _base.w, ih = _base.h;
     double fit = MIN(view.bounds.size.width / iw,
                      view.bounds.size.height / ih);
@@ -2624,6 +2808,25 @@ static BSAnnotateController *g_annotate = nil;
             NSRect b = [self textBoundsForItem:sel];
             NSPoint a = VP(NSMakePoint(b.origin.x, b.origin.y));
             NSPoint c = VP(NSMakePoint(NSMaxX(b), NSMaxY(b)));
+            NSBezierPath *box = [NSBezierPath bezierPathWithRect:
+                NSMakeRect(MIN(a.x, c.x), MIN(a.y, c.y),
+                           fabs(c.x - a.x), fabs(c.y - a.y))];
+            [[NSColor colorWithSRGBRed:0 green:0.45 blue:0.9 alpha:1]
+                setStroke];
+            box.lineWidth = 1.5;
+            CGFloat dash[2] = {5, 3};
+            [box setLineDash:dash count:2 phase:0];
+            [box stroke];
+        }
+    }
+    if (_selectedMosaic >= 0 &&
+        _selectedMosaic < ann_doc_count(_doc)) {
+        const AnnItem *sel = ann_doc_item(_doc, _selectedMosaic);
+        if (sel && sel->tool == ANN_MOSAIC) {
+            NSPoint a = VP(NSMakePoint(MIN(sel->x0, sel->x1),
+                                       MIN(sel->y0, sel->y1)));
+            NSPoint c = VP(NSMakePoint(MAX(sel->x0, sel->x1),
+                                       MAX(sel->y0, sel->y1)));
             NSBezierPath *box = [NSBezierPath bezierPathWithRect:
                 NSMakeRect(MIN(a.x, c.x), MIN(a.y, c.y),
                            fabs(c.x - a.x), fabs(c.y - a.y))];
@@ -2761,14 +2964,26 @@ static BSAnnotateController *g_annotate = nil;
         bs_esc_exit_topmost("key");
         return YES;
     }
-    if (_selectedText < 0 || _textField) return NO;
+    if (_textField) return NO;
     if (e.keyCode == 51 || e.keyCode == 117) {
-        ann_doc_delete(_doc, _selectedText);
-        bs_log_ns([NSString stringWithFormat:
-            @"annotate text deleted idx=%d", _selectedText]);
-        _selectedText = -1;
-        [self refreshImage];
-        return YES;
+        if (_selectedText >= 0) {
+            ann_doc_delete(_doc, _selectedText);
+            bs_log_ns([NSString stringWithFormat:
+                @"annotate text deleted idx=%d", _selectedText]);
+            _selectedText = -1;
+            _selectedMosaic = -1;
+            [self refreshImage];
+            return YES;
+        }
+        if (_selectedMosaic >= 0 &&
+            _selectedMosaic < ann_doc_count(_doc)) {
+            ann_doc_delete(_doc, _selectedMosaic);
+            bs_log_ns([NSString stringWithFormat:
+                @"annotate mosaic deleted idx=%d", _selectedMosaic]);
+            _selectedMosaic = -1;
+            [self refreshImage];
+            return YES;
+        }
     }
     return NO;
 }
@@ -2823,6 +3038,74 @@ static BSAnnotateController *g_annotate = nil;
 }
 - (void)evidenceCommitTextEdit {
     if (_textField) [self commitText:_textField];
+}
+/* 自动脱敏离屏证据（借鉴批B）: 底图含 8 处假敏感串 + 普通数字行,
+   走真实扫描(bsocr_redact_scan 子进程 Vision) + 整批马赛克,
+   再验整批一次撤销/重做 + 单击选中 Delete 删除一件后撤销恢复。
+   返回摘要串供 selftest 日志; 期望 added=8
+   (email1 card1 ip1 apikey2 phone2 idcard1), 普通行 0 命中。 */
+- (NSString *)evidenceAutoRedact {
+    uint64_t cap = (uint64_t)_base.w * _base.h * 4 + 65536;
+    uint8_t *buf = malloc(cap);
+    uint64_t len = bs_app_png_from_rgba(_base.px,
+        (uint64_t)_base.w * _base.h * 4, _base.w, _base.h, buf, cap);
+    NSData *png = len ? [NSData dataWithBytes:buf length:len] : nil;
+    free(buf);
+    if (!png) return @"auto-redact evidence png_encode_failed";
+    uint8_t *out = malloc(262144);
+    size_t outLen = 0;
+    int rc = bsocr_redact_scan(png.bytes, png.length, out, 262144, &outLen);
+    NSString *tsv = rc == 0
+        ? [[NSString alloc] initWithBytes:out length:outLen
+                                 encoding:NSUTF8StringEncoding]
+        : nil;
+    free(out);
+    if (rc != 0 || !tsv)
+        return [NSString stringWithFormat:
+            @"auto-redact evidence scan_failed rc=%d", rc];
+    int counts[ANN_SENS_COUNT], skipped = 0;
+    int before = ann_doc_count(_doc);
+    int added = [self applyRedactTSV:tsv counts:counts skipped:&skipped];
+    int afterAdd = ann_doc_count(_doc);
+    ann_undo(_doc);
+    int afterUndo = ann_doc_count(_doc);
+    ann_redo(_doc);
+    int afterRedo = ann_doc_count(_doc);
+    [self refreshImage];
+    /* 单击第一件马赛克中心选中 -> Delete 删除 -> 撤销恢复 */
+    int deleteOk = 0;
+    for (int i = 0; i < ann_doc_count(_doc); i++) {
+        const AnnItem *it = ann_doc_item(_doc, i);
+        if (!it || it->tool != ANN_MOSAIC) continue;
+        NSPoint c = NSMakePoint((it->x0 + it->x1) / 2,
+                                (it->y0 + it->y1) / 2);
+        [self canvasMouseDown:c view:_canvasView clickCount:1];
+        [self canvasMouseUp:c shift:NO];
+        if (_selectedMosaic == i) {
+            NSEvent *del = [NSEvent
+                keyEventWithType:NSEventTypeKeyDown
+                        location:NSZeroPoint modifierFlags:0
+                       timestamp:0 windowNumber:0 context:nil
+                      characters:@"\177"
+     charactersIgnoringModifiers:@"\177" isARepeat:NO keyCode:51];
+            if ([self canvasKeyDown:del] &&
+                ann_doc_count(_doc) == afterRedo - 1) {
+                ann_undo(_doc);
+                [self refreshImage];
+                deleteOk = ann_doc_count(_doc) == afterRedo;
+            }
+        }
+        break;
+    }
+    return [NSString stringWithFormat:
+        @"auto-redact evidence added=%d skipped=%d email=%d card=%d "
+        @"ip=%d apikey=%d phone=%d idcard=%d doc_before=%d "
+        @"doc_after_add=%d doc_after_undo=%d doc_after_redo=%d "
+        @"delete_ok=%d",
+        added, skipped, counts[ANN_SENS_EMAIL], counts[ANN_SENS_CARD],
+        counts[ANN_SENS_IP], counts[ANN_SENS_APIKEY],
+        counts[ANN_SENS_PHONE], counts[ANN_SENS_IDCARD],
+        before, afterAdd, afterUndo, afterRedo, deleteOk];
 }
 - (void)exitClicked:(NSButton *)sender { [self finishWithExit:(int)sender.tag]; }
 - (void)finishWithExit:(int)exitMode {
@@ -3106,6 +3389,55 @@ void bs_esc_poll(void) {
 }
 
 /* ================= 自验证据（离屏，不抢前台、不触发 TCC） ================= */
+/* 自动脱敏证据底图: 假敏感串 8 处 + 普通数字行(不应命中)。
+   全部为公开测试形态假数据, 非真实个人信息。 */
+static NSData *bs_redact_test_png(void) {
+    int w = 1100, h = 620;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef cg = CGBitmapContextCreate(NULL, w, h, 8, w * 4, cs,
+        (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!cg) return nil;
+    CGContextSetRGBFillColor(cg, 1, 1, 1, 1);
+    CGContextFillRect(cg, CGRectMake(0, 0, w, h));
+    NSArray<NSString *> *lines = @[
+        @"Email: zhang.san@example.com",
+        @"Phone: 13800138000   Backup: 139 1234 5678",
+        @"Card: 6222 0212 3456 7894",
+        @"ID: 110101199003071233",
+        @"Server: 192.168.1.100",
+        @"Key: sk-abc123XYZ456def789GHI012jkl345",
+        @"AWS: AKIAIOSFODNN7EXAMPLE",
+        @"Order: 2026123100012345   Amount: 12345.67",
+        @"Date: 2026-12-31   Version: 10.0.26   Count: 987654",
+        @"BadCard: 4111111111111112   Tel2: 12345678901",
+    ];
+    CTFontRef font = CTFontCreateWithName(CFSTR("Helvetica"), 30, NULL);
+    CGColorRef black = CGColorCreateGenericRGB(0, 0, 0, 1);
+    for (NSUInteger i = 0; i < lines.count; i++) {
+        NSAttributedString *as = [[NSAttributedString alloc]
+            initWithString:lines[i] attributes:@{
+                (__bridge NSString *)kCTFontAttributeName:
+                    (__bridge id)font,
+                (__bridge NSString *)kCTForegroundColorAttributeName:
+                    (__bridge id)black,
+            }];
+        CTLineRef line = CTLineCreateWithAttributedString(
+            (__bridge CFAttributedStringRef)as);
+        CGContextSetTextPosition(cg, 40, h - 70 - (CGFloat)i * 56);
+        CTLineDraw(line, cg);
+        CFRelease(line);
+    }
+    CFRelease(font);
+    CGColorRelease(black);
+    CGImageRef img = CGBitmapContextCreateImage(cg);
+    CGContextRelease(cg);
+    if (!img) return nil;
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:img];
+    CGImageRelease(img);
+    return [rep representationUsingType:NSBitmapImageFileTypePNG
+                             properties:@{}];
+}
 static NSData *bs_synthetic_png(void) {
     int w = 900, h = 560;
     uint8_t *px = malloc((size_t)w * h * 4);
@@ -3278,6 +3610,24 @@ int bs_app_selftest_evidence(const uint8_t *dir, size_t dir_len) {
             if (edited) [edited writeToFile:
                 [dirPath stringByAppendingPathComponent:
                     @"annotate-text-edited.png"] atomically:YES];
+        }
+        /* 自动脱敏证据（借鉴批B, 不计入 mask）: 假敏感串底图 ->
+           真实扫描整批马赛克 -> 产物图 + 整窗图(按钮可见) */
+        {
+            BSAnnotateController *ann2 = [[BSAnnotateController alloc]
+                initWithPNG:bs_redact_test_png() scale:1.0];
+            if (ann2) {
+                NSString *summary = [ann2 evidenceAutoRedact];
+                bs_log_ns([NSString stringWithFormat:
+                    @"selftest %@", summary]);
+                NSData *redacted = [ann2 finalPNG];
+                if (redacted) [redacted writeToFile:
+                    [dirPath stringByAppendingPathComponent:
+                        @"annotate-auto-redact.png"] atomically:YES];
+                bs_render_view_png_dark(ann2.window.contentView,
+                    [dirPath stringByAppendingPathComponent:
+                        @"annotate-auto-redact-window.png"], NO);
+            }
         }
         /* 设置窗离屏证据（深浅两档） */
         NSString *settingsPath = [dirPath stringByAppendingPathComponent:

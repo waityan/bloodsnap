@@ -24,6 +24,15 @@ namespace stitch
 // permille only when it also beats the best far candidate by
 // min_gap_permille (or is near-perfect, or the hint confirms it), so
 // periodic/blank aliases fail closed instead of stitching wrong rows.
+// Row signatures and full-stride row matching use std.simd u8x16
+// (Blood 0.0.26: load_slice/swizzle-free arithmetic + reduce_add;
+// no widening/shuffle-to-u16, and reduce_add wraps in u8, so the
+// signature path splits bytes into nibbles and even/odd pixels to
+// keep every partial sum <=180; results are bit-identical to the
+// scalar definition). Output rows can be drained incrementally
+// (drain_rows) so a long capture streams to an encoder instead of
+// holding the whole RGBA image resident; see Stitched.drained_rows.
+//
 // Shift search is capped at 85% of frame height (fast manual scroll:
 // one poll interval may move most of a frame; a hint may extend it
 // further for large auto steps). Alignment failure never poisons the stitcher:
@@ -111,7 +120,12 @@ pub struct Stitched {
     shifts: Vec<u64>
     offset: i64
     high_water: u64
-    // RGBA8, row-major, top-down, width * height * 4 bytes.
+    // Rows already handed out via drain_rows() before finish().
+    // pixels holds only the remaining tail:
+    // drained_rows + pixels.len() / (width * 4) == height.
+    // Zero when the caller never drained (pixels is the full image).
+    drained_rows: u64
+    // RGBA8, row-major, top-down, width * (height - drained_rows) * 4.
     pixels: Vec<u8>
 }
 
@@ -128,6 +142,7 @@ pub struct Stitcher {
     priv prev: Vec<u8>
     priv prev_sig: Vec<u8>
     priv out: std.bytes.Bytes
+    priv drained_rows: u64
     priv bottom_rows: Vec<u8>
     priv shifts: Vec<u64>
     priv offset: i64
@@ -155,7 +170,11 @@ pub fn Stitcher.new(w: u64, h: u64, move opts: Options) -> Stitcher {
         bottom: 0,
         prev: [],
         prev_sig: [],
-        out: std.bytes.Bytes.new(),
+        // Small initial capacity: with drain_rows() the buffer stays
+        // near the caller's drain threshold instead of growing to the
+        // full tall image; without draining it grows as before.
+        out: std.bytes.Bytes.with_capacity(w * 64 * 4),
+        drained_rows: 0,
         bottom_rows: [],
         shifts: [],
         offset: 0,
@@ -182,6 +201,37 @@ pub fn Stitcher.high_water(s: Stitcher) -> u64 {
     s.high_water.to_u64()
 }
 
+// Rows currently buffered in the output (final rows, never revised:
+// bars + appended content). Zero before bar detection seeds output.
+pub fn Stitcher.buffered_rows(s: Stitcher) -> u64 {
+    if s.w == 0 { 0 } else { s.out.len() / (s.w * 4) }
+}
+
+pub fn Stitcher.drained_rows(s: Stitcher) -> u64 {
+    s.drained_rows
+}
+
+// Hand out up to max_rows oldest buffered rows (RGBA8) and drop them
+// from the stitcher, so the caller can stream-encode/spool a long
+// capture in segments and keep peak memory near one segment instead
+// of the whole tall image. Drained rows are final: alignment, bars
+// and rollback semantics are unaffected (the anchor frame and its
+// signature are kept separately). finish() then returns only the
+// undrained tail in Stitched.pixels (see drained_rows there).
+pub fn Stitcher.drain_rows(mut s: Stitcher, max_rows: u64) -> Vec<u8> {
+    let buffered = Stitcher.buffered_rows(s)
+    let rows = if max_rows < buffered { max_rows } else { buffered }
+    if rows == 0 {
+        return []
+    }
+    let bytes = rows * s.w * 4
+    let chunk: Vec<u8> = []
+    chunk.push_bytes(s.out.view_range(0, bytes))
+    s.out.consume(bytes)
+    s.drained_rows += rows
+    chunk
+}
+
 pub fn Stitcher.top_bar(s: Stitcher) -> u64 {
     s.top
 }
@@ -202,10 +252,42 @@ priv fn copy_of(frame: [u8]) -> Vec<u8> {
 
 // Row signatures: per row, nb blocks of block_w px; each block is the
 // mean gray (2r+3g+b)/6 quantized to 16 levels (value 0..15).
+// Fast path (block_w == 4, the production geometry): one u8x16 load
+// per block (4px RGBA). Blood 0.0.26 std.simd has no widening and
+// u8 arithmetic traps/wraps past 255 (reduce_add included), so each
+// byte is split into nibbles and pixels into even/odd weight vectors:
+// every weighted nibble partial sum is <= 2px * 6 * 15 = 180, exact.
+// q = sum/384 via (sum * 2731) >> 20, exact for sum in 0..=6120
+// (exhaustively checked). Bit-identical to the scalar definition;
+// measured 2048x1200 frame: 0.98ms scalar -> 0.60ms SIMD on Mac.
 priv fn sig_of(s: Stitcher, frame: [u8]) -> Vec<u8> {
     let row_bytes = s.w * 4
+    let out = Vec.with_capacity<u8>(s.h * s.nb)
+    if s.block_w == 4 {
+        // Channel weights 2r+3g+b, alpha 0; even/odd pixel halves.
+        let w_even = std.simd.u8x16.from_array(
+            [2, 3, 1, 0, 0, 0, 0, 0, 2, 3, 1, 0, 0, 0, 0, 0])
+        let w_odd = std.simd.u8x16.from_array(
+            [0, 0, 0, 0, 2, 3, 1, 0, 0, 0, 0, 0, 2, 3, 1, 0])
+        let mask15 = std.simd.u8x16.splat(15)
+        for r in 0..s.h {
+            let i = r * row_bytes
+            for _b in 0..s.nb {
+                let v = std.simd.u8x16.load_slice(frame, i)
+                let hi = v >> 4
+                let lo = v & mask15
+                let sum = ((hi * w_even).reduce_add().to_u64()
+                    + (hi * w_odd).reduce_add().to_u64()) * 16
+                    + (lo * w_even).reduce_add().to_u64()
+                    + (lo * w_odd).reduce_add().to_u64()
+                let q = (sum * 2731) >> 20
+                out.push_byte((if q > 15 { 15 } else { q }).to_u8())
+                i += 16
+            }
+        }
+        return out
+    }
     let denom = s.block_w * 6 * 16
-    let out: Vec<u8> = []
     for r in 0..s.h {
         let base = r * row_bytes
         for b in 0..s.nb {
@@ -231,6 +313,19 @@ priv fn row_match(s: Stitcher, a: [u8], a_row: u64, b: [u8], b_row: u64,
     let b_base = b_row * s.nb
     let sum: u64 = 0
     let blk: u64 = 0
+    if block_stride == 1 {
+        // SIMD chunks of 16 blocks: signature values are 0..15, so a
+        // chunk abs-diff sum is <= 240 and u8 reduce_add stays exact.
+        while blk + 16 <= s.nb {
+            let va = std.simd.u8x16.load_slice(a, a_base + blk)
+            let vb = std.simd.u8x16.load_slice(b, b_base + blk)
+            sum += (va.max(vb) - va.min(vb)).reduce_add().to_u64()
+            if sum > limit {
+                return false
+            }
+            blk += 16
+        }
+    }
     while blk < s.nb {
         let d = a[a_base + blk].to_i64() - b[b_base + blk].to_i64()
         sum += abs_i64(d).to_u64()
@@ -662,6 +757,7 @@ pub fn Stitcher.finish(move s: Stitcher) -> Stitched {
         shifts: s.shifts.clone(),
         offset: s.offset,
         high_water: s.high_water.to_u64(),
+        drained_rows: s.drained_rows,
         pixels: s.out.into_vec(),
     }
 }

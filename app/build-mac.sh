@@ -5,10 +5,10 @@
 # 签名根治（2026-12-30）：禁止 ad-hoc 签名。ad-hoc 每次重装 cdhash 变，
 # TCC（屏幕录制/辅助功能）授权随之失效，用户每次都要重新加权限。
 # 一律用登录钥匙串里的自签代码签名证书「BloodSnap Signing」
-# （code signing EKU，
+# （SHA-1 C4D1C3DE3D557B3B20CC2A152DA2796123230CBD，code signing EKU，
 # 已设信任；私钥只留 Mac 登录钥匙串，不导出不外传）签名，
 # designated requirement 固定为
-#   identifier "com.waityan.bloodsnap" and certificate root = H"<your-cert-sha1>"
+#   identifier "com.waityan.bloodsnap" and certificate root = H"c4d1c3de..."
 # 授权跨重装保留。身份缺失/不可用时构建直接失败，绝不回退 ad-hoc。
 # 可用 BLOODSNAP_SIGN_IDENTITY 覆盖身份名（换证书时同步改本注释）。
 #
