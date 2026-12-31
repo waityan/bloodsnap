@@ -318,3 +318,9 @@ pre-alpha 变更风险靠钉版 0.0.26+核哈希防御；桌面向文档/示例�
 
 这些都没挡住交付：小体积原生桌面工具与确定性计算核心，Blood 已经
 在我们工具箱里占位；UI 重活与 Web 等生态成熟再说。
+
+## License / 许可
+
+MIT © 2026 Wayne Chan. See [LICENSE](LICENSE).
+
+MIT 许可 © 2026 Wayne Chan，详见 [LICENSE](LICENSE)。
