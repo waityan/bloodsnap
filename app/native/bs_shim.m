@@ -2364,7 +2364,7 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
     y -= 52;
     bs_settings_label(BS_L(@"关于", @"About"), 20, y + 4, 170, content);
     NSTextField *about = bs_settings_label(
-        BS_L(@"BloodSnap 0.3.5 小截图工具", @"BloodSnap 0.3.5 screenshot tool"),
+        BS_L(@"BloodSnap 0.3.7 小截图工具", @"BloodSnap 0.3.7 screenshot tool"),
         198, y + 4, width - 218, content);
     about.font = [NSFont systemFontOfSize:13];
     y -= 36;

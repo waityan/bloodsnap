@@ -14,12 +14,89 @@
 #import <ImageIO/ImageIO.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/select.h>
+#include <signal.h>
 #include "bs_i18n.h"
 
 extern void bs_app_toast(const uint8_t *utf8, size_t len);
 extern void bs_app_log(const uint8_t *utf8, size_t len);
 extern void bs_app_set_ocr_busy(bool busy);
 static void bsocr_log(NSString *msg){const char *c=msg.UTF8String;bs_app_log((const uint8_t*)c,strlen(c));}
+
+/* 引擎坏死自愈（2026-12-31 实证）：长运行进程内 Vision 自 04:47 起
+   恒报错（keepwarm 125 次全 rc=2、真实 OCR status=2），重启进程
+   即恢复（13:50 重启 keepwarm rc=0）。旧版 NSError 详情没记，
+   根因只能定位到进程内状态坏死（疑睡眠唤醒/编译缓存回收后
+   Vision 连接未恢复）。对策三层：①错误详情全记日志；
+   ②降级参数重试（默认 revision/自动语言/快速模式）；
+   ③仍失败判定引擎坏死 -> 保存待识别图 + 自重启（10 分钟冷却
+   防循环），重启后自动补识别复制。 */
+static NSString *g_bsocr_last_error = nil;
+static int g_bsocr_consecutive_failures = 0;
+static BOOL g_bsocr_restart_scheduled = NO;
+extern bool bs_app_capture_active(void);
+static int bsocr_warm_via_host(void);
+static void bsocr_host_kill(NSString *reason);
+static NSLock *g_bsocr_host_lock_fwd(void);
+static NSString *bsocr_support_dir(void) {
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:
+        @"Library/Application Support/BloodSnap"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+void bsocr_last_error_text(char *buf, size_t cap) {
+    snprintf(buf, cap, "%s",
+             g_bsocr_last_error ? g_bsocr_last_error.UTF8String : "");
+}
+int bsocr_restart_scheduled(void) { return g_bsocr_restart_scheduled ? 1 : 0; }
+static BOOL bsocr_restart_cooldown_ok(void) {
+    NSString *stamp = [bsocr_support_dir()
+        stringByAppendingPathComponent:@"ocr-restart-stamp"];
+    NSDictionary *attrs = [[NSFileManager defaultManager]
+        attributesOfItemAtPath:stamp error:nil];
+    NSDate *mtime = attrs[NSFileModificationDate];
+    if (mtime && -[mtime timeIntervalSinceNow] < 600) return NO;
+    return YES;
+}
+static void bsocr_schedule_self_restart(NSString *reason) {
+    if (g_bsocr_restart_scheduled) return;
+    NSString *bundle = [NSBundle mainBundle].bundlePath;
+    if (![bundle hasSuffix:@".app"]) {
+        bsocr_log([NSString stringWithFormat:
+            @"ocr engine dead (%@) but not running from .app, "
+            @"no self-restart", reason]);
+        return;
+    }
+    if (!bsocr_restart_cooldown_ok()) {
+        bsocr_log([NSString stringWithFormat:
+            @"ocr engine dead (%@) but restart cooldown (<10min), "
+            @"skip self-restart", reason]);
+        return;
+    }
+    g_bsocr_restart_scheduled = YES;
+    NSString *stamp = [bsocr_support_dir()
+        stringByAppendingPathComponent:@"ocr-restart-stamp"];
+    [[NSDate date].description writeToFile:stamp atomically:YES
+        encoding:NSUTF8StringEncoding error:nil];
+    bsocr_log([NSString stringWithFormat:
+        @"ocr engine dead (%@), self-restart in 1.5s bundle=%@",
+        reason, bundle]);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSTask *task = [[NSTask alloc] init];
+            task.launchPath = @"/bin/sh";
+            task.arguments = @[@"-c",
+                @"sleep 0.8; /usr/bin/open \"$1\"",
+                @"bloodsnap-ocr-restart", bundle];
+            [task launch];
+            bsocr_log(@"ocr self-restart: relaunch scheduled, exiting");
+            exit(0);
+        });
+    });
+}
 
 static CGImageRef bsocr_resized(CGImageRef image, double factor) {
     size_t w = (size_t)llround((double)CGImageGetWidth(image) * factor);
@@ -101,22 +178,55 @@ static long g_bsocr_last_chars = 0;
 static BOOL g_bsocr_warming = NO;
 
 static NSString *bsocr_icon_filter(NSString *line, double conf);
+static NSString *bsocr_recognize_variant(CGImageRef image, double *avgConf,
+                                         int variant);
 // One scale. Returns text (possibly empty) or nil on vision error.
 static NSString *bsocr_recognize_single(CGImageRef image, double *avgConf) {
+    return bsocr_recognize_variant(image, avgConf, 0);
+}
+/* variant: 0 主参数(rev2/配置语言/accurate) 1 默认 revision+自动
+   语言 2 快速模式。主参数 Vision 报错时降级重试，任一成功即用。 */
+static NSString *bsocr_recognize_variant(CGImageRef image, double *avgConf,
+                                         int variant) {
     VNRecognizeTextRequest *request = getenv("BSOCR_COMPLETION")
         ? [[VNRecognizeTextRequest alloc] initWithCompletionHandler:
               ^(VNRequest *req, NSError *err) {}]
         : [[VNRecognizeTextRequest alloc] init];
-    request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-    request.recognitionLanguages = bsocr_languages();
-    request.usesLanguageCorrection = YES;
-    request.automaticallyDetectsLanguage = NO;
-    request.revision = 2;
+    if (variant == 2) {
+        request.recognitionLevel = VNRequestTextRecognitionLevelFast;
+        request.recognitionLanguages = bsocr_languages();
+        request.usesLanguageCorrection = YES;
+        request.automaticallyDetectsLanguage = NO;
+    } else if (variant == 1) {
+        /* 默认 revision + 配置语言（自动语言实测会误判语种出乱码，不用） */
+        request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+        request.recognitionLanguages = bsocr_languages();
+        request.automaticallyDetectsLanguage = NO;
+        request.usesLanguageCorrection = YES;
+    } else {
+        request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+        request.recognitionLanguages = bsocr_languages();
+        request.usesLanguageCorrection = YES;
+        request.automaticallyDetectsLanguage = NO;
+        request.revision = getenv("BSOCR_SIMULATE_VISION_ERROR")
+            ? 999 : 2;
+    }
     VNImageRequestHandler *handler =
         [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
     NSError *error = nil;
     BOOL ok = [handler performRequests:@[request] error:&error];
-    if (!ok || error) return nil;
+    if (!ok || error) {
+        NSString *desc = error ? error.localizedDescription : @"no error object";
+        g_bsocr_last_error = [NSString stringWithFormat:
+            @"%@ %ld %@", error.domain ?: @"Vision",
+            (long)error.code, desc];
+        bsocr_log([NSString stringWithFormat:
+            @"ocr vision error variant=%d image=%zux%zu domain=%@ "
+            @"code=%ld desc=%@",
+            variant, CGImageGetWidth(image), CGImageGetHeight(image),
+            error.domain ?: @"(null)", (long)error.code, desc]);
+        return nil;
+    }
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     double confSum = 0;
     for (VNRecognizedTextObservation *obs in request.results) {
@@ -375,6 +485,10 @@ static int bsocr_recognize_inner(const uint8_t *imageBytes, size_t imageLen,
         CFRelease(source);
         if (!image) return 1;
 
+        bsocr_log([NSString stringWithFormat:
+            @"ocr input bytes=%zu image=%zux%zu languages=%@",
+            imageLen, CGImageGetWidth(image), CGImageGetHeight(image),
+            [bsocr_languages() componentsJoinedByString:@","]]);
         double scales[5] = {1.0, 1.4, 2.0, 2.8, 0.7};
         int scaleCount = CGImageGetHeight(image) <= 20 ? 4 : 3;
         if (getenv("BSOCR_EXTRA_SCALES")) scaleCount = 5;
@@ -432,7 +546,14 @@ static int bsocr_recognize_inner(const uint8_t *imageBytes, size_t imageLen,
         NSString *merged = nil;
         if (kept.count == 0) {
             double conf = 0;
-            merged = bsocr_recognize_single(image, &conf);
+            /* 主参数全倍率失败：降级参数链重试（默认 revision/
+               自动语言 -> 快速模式），成功即用并记日志 */
+            for (int variant = 1; variant <= 2 && !merged; variant++) {
+                merged = bsocr_recognize_variant(image, &conf, variant);
+                if (merged)
+                    bsocr_log([NSString stringWithFormat:
+                        @"ocr fallback variant=%d succeeded", variant]);
+            }
             CGImageRelease(image);
             if (!merged) return 2;
             confTotal = conf;
@@ -537,6 +658,8 @@ int bsocr_warm_up(void) {
         g_bsocr_warming = NO;
         g_bsocr_last_warm = [NSDate date];
         g_bsocr_last_warm_ms = -[t0 timeIntervalSinceNow] * 1000;
+        if (text) g_bsocr_consecutive_failures = 0;
+        else g_bsocr_consecutive_failures++;
         return text ? 0 : 2;
     }
 }
@@ -564,7 +687,8 @@ static void bsocr_keepwarm_tick(void) {
     }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSDate *t0 = [NSDate date];
-        int rc = bsocr_warm_up();
+        int rc = bsocr_warm_via_host();
+        if (rc < 0) rc = 2;
         double ms = -[t0 timeIntervalSinceNow] * 1000;
         BOOL adaptive = g_bsocr_adaptive_until &&
             [g_bsocr_adaptive_until timeIntervalSinceNow] > 0;
@@ -575,8 +699,17 @@ static void bsocr_keepwarm_tick(void) {
             next_delay = MIN(30.0 * (1 << shift), 300.0);
             bsocr_log([NSString stringWithFormat:
                 @"ocr keepwarm rc=%d elapsed_ms=%.0f failures=%d "
-                @"backoff_s=%.0f", rc, ms,
-                g_bsocr_keepwarm_failures, next_delay]);
+                @"backoff_s=%.0f error=%@", rc, ms,
+                g_bsocr_keepwarm_failures, next_delay,
+                g_bsocr_last_error ?: @""]);
+            /* 子进程隔离：保温失败杀 host，下周期重生新进程，
+               主进程不受 Vision 坏死污染，不再需要整 app 重启 */
+            {
+                NSLock *lk = g_bsocr_host_lock_fwd();
+                [lk lock];
+                bsocr_host_kill(@"keepwarm failed");
+                [lk unlock];
+            }
         } else {
             g_bsocr_keepwarm_failures = 0;
             if (ms > 5000 && !adaptive) {
@@ -619,6 +752,47 @@ void bsocr_keepwarm_start(void) {
     if (g_bsocr_keepwarm_timer) return;
     bsocr_keepwarm_schedule(3); /* 首热异步，启动不等 Vision */
     bsocr_log(@"ocr keepwarm started (first warm in 3s, async)");
+    /* 自重启恢复：有待识别图（10 分钟内）自动补识别复制 */
+    NSString *pending = [bsocr_support_dir()
+        stringByAppendingPathComponent:@"pending-ocr.png"];
+    NSDictionary *attrs = [[NSFileManager defaultManager]
+        attributesOfItemAtPath:pending error:nil];
+    NSDate *mtime = attrs[NSFileModificationDate];
+    if (mtime && -[mtime timeIntervalSinceNow] < 600) {
+        bsocr_log(@"ocr pending image found, recovering in 4s");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(4 * NSEC_PER_SEC)),
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSData *png = [NSData dataWithContentsOfFile:pending];
+            [[NSFileManager defaultManager] removeItemAtPath:pending
+                                                       error:nil];
+            if (!png.length) return;
+            uint8_t *out = malloc(262144);
+            size_t outLen = 0; int64_t conf = 0, obs = 0;
+            int rc = bsocr_recognize_inner(png.bytes, png.length,
+                out, 262144, &outLen, &conf, &obs);
+            if (rc == 0 && outLen > 0) {
+                extern int bsocr_copy_to_clipboard(const uint8_t *, size_t);
+                bsocr_copy_to_clipboard(out, outLen);
+                NSString *msg = BS_L(
+                    @"OCR 引擎已恢复，识别结果已复制到剪贴板",
+                    @"OCR engine recovered; result copied to clipboard");
+                bs_app_toast((const uint8_t *)msg.UTF8String,
+                             strlen(msg.UTF8String));
+                bsocr_log([NSString stringWithFormat:
+                    @"ocr pending recovery ok chars=%zu", outLen]);
+            } else {
+                bsocr_log([NSString stringWithFormat:
+                    @"ocr pending recovery failed rc=%d error=%@",
+                    rc, g_bsocr_last_error ?: @""]);
+            }
+            free(out);
+        });
+    } else if (mtime) {
+        [[NSFileManager defaultManager] removeItemAtPath:pending
+                                                   error:nil];
+        bsocr_log(@"ocr pending image stale (>10min), discarded");
+    }
 }
 void bsocr_keepwarm_reschedule(void) {
     g_bsocr_keepwarm_failures = 0;
@@ -649,6 +823,185 @@ void bsocr_engine_state(char *buf, size_t cap) {
     snprintf(buf, cap, "%s", s.UTF8String);
 }
 
+
+/* ===== OCR 子进程隔离（2026-12-31，学 margbug01 思路不抄代码）=====
+   长跑进程内 Vision 坏死（04:47 起恒 rc=2、重启才好）正解：
+   识别/保温移独立子进程（同二进制 --ocr-host），坏死杀子进程
+   重生即可，主进程不带 Vision 常驻内存。协议：stdin 每请求
+   1 字节命令(W 保温/R 识别)+u32 长度+载荷；stdout 回 u32 长度
+   +载荷(R: i32 rc+i64 conf+i64 obs+文本；W: i32 rc)。
+   子进程空闲由保温心跳保活；传输失败/超时杀进程重试一次；
+   子进程路全失败才回退进程内识别（最后兜底）。 */
+static BOOL bsocr_read_full(int fd, void *buf, size_t len, double timeout_s) {
+    size_t got = 0;
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout_s];
+    while (got < len) {
+        double remain = [deadline timeIntervalSinceNow];
+        if (remain <= 0) return NO;
+        fd_set rf; FD_ZERO(&rf); FD_SET(fd, &rf);
+        struct timeval tv = {(time_t)remain,
+            (suseconds_t)((remain - (time_t)remain) * 1e6)};
+        if (select(fd + 1, &rf, NULL, NULL, &tv) <= 0) return NO;
+        ssize_t n = read(fd, (char *)buf + got, len - got);
+        if (n <= 0) return NO;
+        got += (size_t)n;
+    }
+    return YES;
+}
+static BOOL bsocr_write_full(int fd, const void *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = write(fd, (const char *)buf + sent, len - sent);
+        if (n <= 0) return NO;
+        sent += (size_t)n;
+    }
+    return YES;
+}
+int bsocr_host_main(void) {
+    signal(SIGPIPE, SIG_IGN);
+    bsocr_log([NSString stringWithFormat:
+        @"ocr host started pid=%d", getpid()]);
+    for (;;) {
+        uint8_t cmd; uint32_t len = 0;
+        if (!bsocr_read_full(0, &cmd, 1, 3600)) break;
+        if (!bsocr_read_full(0, &len, 4, 30)) break;
+        if (len > 64 * 1024 * 1024) break;
+        NSMutableData *payload = [NSMutableData dataWithLength:len];
+        if (len && !bsocr_read_full(0, payload.mutableBytes, len, 30))
+            break;
+        NSMutableData *resp = [NSMutableData data];
+        if (cmd == 'W') {
+            int32_t rc = bsocr_warm_up();
+            [resp appendBytes:&rc length:4];
+        } else if (cmd == 'R') {
+            uint8_t *out = malloc(262144);
+            size_t outLen = 0; int64_t conf = 0, obs = 0;
+            int32_t rc = bsocr_recognize_inner(payload.bytes, len,
+                out, 262144, &outLen, &conf, &obs);
+            [resp appendBytes:&rc length:4];
+            [resp appendBytes:&conf length:8];
+            [resp appendBytes:&obs length:8];
+            if (rc == 0 && outLen) [resp appendBytes:out length:outLen];
+            if (rc != 0 && g_bsocr_last_error) {
+                const char *e = g_bsocr_last_error.UTF8String;
+                [resp appendBytes:e length:strlen(e)];
+            }
+            free(out);
+        } else break;
+        uint32_t rlen = (uint32_t)resp.length;
+        if (!bsocr_write_full(1, &rlen, 4) ||
+            !bsocr_write_full(1, resp.bytes, resp.length)) break;
+    }
+    bsocr_log([NSString stringWithFormat:
+        @"ocr host exiting pid=%d", getpid()]);
+    return 0;
+}
+
+static NSTask *g_bsocr_host = nil;
+static NSFileHandle *g_bsocr_host_in = nil;
+static NSFileHandle *g_bsocr_host_out = nil;
+static NSLock *g_bsocr_host_lock = nil;
+static NSLock *g_bsocr_host_lock_fwd(void) {
+    if (!g_bsocr_host_lock) g_bsocr_host_lock = [[NSLock alloc] init];
+    return g_bsocr_host_lock;
+}
+static void bsocr_host_kill(NSString *reason) {
+    if (g_bsocr_host) {
+        bsocr_log([NSString stringWithFormat:
+            @"ocr host kill pid=%d reason=%@",
+            g_bsocr_host.processIdentifier, reason]);
+        [g_bsocr_host terminate];
+        g_bsocr_host = nil; g_bsocr_host_in = nil; g_bsocr_host_out = nil;
+    }
+}
+static BOOL bsocr_host_ensure(void) {
+    if (g_bsocr_host && g_bsocr_host.isRunning) return YES;
+    g_bsocr_host = nil;
+    NSString *exe = [NSBundle mainBundle].executablePath;
+    if (!exe) return NO;
+    NSTask *task = [[NSTask alloc] init];
+    task.launchPath = exe;
+    task.arguments = @[@"--ocr-host"];
+    NSPipe *inPipe = [NSPipe pipe], *outPipe = [NSPipe pipe];
+    task.standardInput = inPipe;
+    task.standardOutput = outPipe;
+    @try { [task launch]; } @catch (NSException *e) {
+        bsocr_log([NSString stringWithFormat:
+            @"ocr host spawn failed %@", e.reason]);
+        return NO;
+    }
+    g_bsocr_host = task;
+    g_bsocr_host_in = inPipe.fileHandleForWriting;
+    g_bsocr_host_out = outPipe.fileHandleForReading;
+    bsocr_log([NSString stringWithFormat:
+        @"ocr host spawned pid=%d", task.processIdentifier]);
+    return YES;
+}
+/* 发一请求收响应；失败返回 nil（调用方杀进程重试） */
+static NSData *bsocr_host_roundtrip(uint8_t cmd, NSData *payload,
+                                    double timeout_s) {
+    if (!bsocr_host_ensure()) return nil;
+    int wfd = g_bsocr_host_in.fileDescriptor;
+    int rfd = g_bsocr_host_out.fileDescriptor;
+    uint32_t len = (uint32_t)payload.length;
+    if (!bsocr_write_full(wfd, &cmd, 1) ||
+        !bsocr_write_full(wfd, &len, 4) ||
+        (len && !bsocr_write_full(wfd, payload.bytes, len)))
+        return nil;
+    uint32_t rlen = 0;
+    if (!bsocr_read_full(rfd, &rlen, 4, timeout_s)) return nil;
+    if (rlen > 64 * 1024 * 1024) return nil;
+    NSMutableData *resp = [NSMutableData dataWithLength:rlen];
+    if (rlen && !bsocr_read_full(rfd, resp.mutableBytes, rlen, 30))
+        return nil;
+    return resp;
+}
+static int bsocr_recognize_via_host(const uint8_t *imageBytes,
+                    size_t imageLen, uint8_t *out, size_t outCap,
+                    size_t *outLen, int64_t *confMilli,
+                    int64_t *observations) {
+    if (!g_bsocr_host_lock) g_bsocr_host_lock = [[NSLock alloc] init];
+    [g_bsocr_host_lock lock];
+    NSData *payload = [NSData dataWithBytes:imageBytes length:imageLen];
+    NSData *resp = nil;
+    for (int attempt = 0; attempt < 2 && !resp; attempt++) {
+        resp = bsocr_host_roundtrip('R', payload, 90);
+        if (!resp) {
+            bsocr_log([NSString stringWithFormat:
+                @"ocr host roundtrip failed attempt=%d", attempt]);
+            bsocr_host_kill(@"roundtrip failed");
+        }
+    }
+    [g_bsocr_host_lock unlock];
+    if (!resp || resp.length < 20) return -1;
+    const uint8_t *b = resp.bytes;
+    int32_t rc; int64_t conf, obs;
+    memcpy(&rc, b, 4); memcpy(&conf, b + 4, 8); memcpy(&obs, b + 12, 8);
+    if (confMilli) *confMilli = conf;
+    if (observations) *observations = obs;
+    size_t bodyLen = resp.length - 20;
+    if (rc == 0) {
+        if (bodyLen > outCap) return 3;
+        if (bodyLen) memcpy(out, b + 20, bodyLen);
+        if (outLen) *outLen = bodyLen;
+    } else if (bodyLen) {
+        g_bsocr_last_error = [[NSString alloc]
+            initWithBytes:b + 20 length:bodyLen
+                 encoding:NSUTF8StringEncoding];
+    }
+    return rc;
+}
+static int bsocr_warm_via_host(void) {
+    if (!g_bsocr_host_lock) g_bsocr_host_lock = [[NSLock alloc] init];
+    [g_bsocr_host_lock lock];
+    NSData *resp = bsocr_host_roundtrip('W', [NSData data], 90);
+    if (!resp) bsocr_host_kill(@"warm roundtrip failed");
+    [g_bsocr_host_lock unlock];
+    if (!resp || resp.length < 4) return -1;
+    int32_t rc; memcpy(&rc, resp.bytes, 4);
+    return rc;
+}
+
 /* 识别入口包装：后台跑 + 主线程等，>4s 慢提示（同步 OCRSnap：
    只在真慢时提示，4s 阈值量出）、识别中菜单栏图标变沙漏、
    冷编译 >5s 后补偿预热两次、记上次耗时/字数。 */
@@ -659,8 +1012,13 @@ int bsocr_recognize(const uint8_t *imageBytes, size_t imageLen,
     __block int rc = 2;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        rc = bsocr_recognize_inner(imageBytes, imageLen, out, outCap,
-                                   outLen, confMilli, observations);
+        rc = bsocr_recognize_via_host(imageBytes, imageLen, out, outCap,
+                                      outLen, confMilli, observations);
+        if (rc < 0) {
+            bsocr_log(@"ocr host unavailable, in-process fallback");
+            rc = bsocr_recognize_inner(imageBytes, imageLen, out, outCap,
+                                       outLen, confMilli, observations);
+        }
         dispatch_semaphore_signal(sem);
     });
     bs_app_set_ocr_busy(true);
@@ -699,7 +1057,25 @@ int bsocr_recognize(const uint8_t *imageBytes, size_t imageLen,
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                 (int64_t)(1 + i * 5) * NSEC_PER_SEC),
                 dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
-                ^{ bsocr_warm_up(); });
+                ^{ bsocr_warm_via_host(); });
+    }
+    bsocr_log([NSString stringWithFormat:
+        @"ocr done rc=%d ms=%.0f chars=%ld error=%@",
+        rc, ms, g_bsocr_last_chars,
+        rc == 0 ? @"" : (g_bsocr_last_error ?: @"")]);
+    if (rc == 2) {
+        /* 引擎坏死：保存待识别图，自重启后自动补识别复制 */
+        NSString *pending = [bsocr_support_dir()
+            stringByAppendingPathComponent:@"pending-ocr.png"];
+        NSData *png = [NSData dataWithBytes:imageBytes length:imageLen];
+        if ([png writeToFile:pending atomically:YES])
+            bsocr_log([NSString stringWithFormat:
+                @"ocr pending image saved bytes=%zu for post-restart "
+                @"recovery", imageLen]);
+        bsocr_schedule_self_restart(@"real ocr status=2");
+    } else if (rc == 0) {
+        g_bsocr_consecutive_failures = 0;
+        g_bsocr_last_error = nil;
     }
     bs_mem_relief("ocr-done"); /* 多倍率缩放图/模型临时页还系统 */
     return rc;

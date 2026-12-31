@@ -27,6 +27,17 @@ static NSString *bs_log_path(void) {
                               withIntermediateDirectories:YES attributes:nil error:nil];
     return [dir stringByAppendingPathComponent:@"BloodSnap.log"];
 }
+static void bs_log_rotate_if_needed(NSString *path) {
+    /* 轮转防无限涨：超 2MB 挪为 BloodSnap.log.1（只留一份） */
+    NSDictionary *attrs = [[NSFileManager defaultManager]
+        attributesOfItemAtPath:path error:nil];
+    if ([attrs[NSFileSize] unsignedLongLongValue] > 2 * 1024 * 1024) {
+        NSString *old = [path stringByAppendingString:@".1"];
+        [[NSFileManager defaultManager] removeItemAtPath:old error:nil];
+        [[NSFileManager defaultManager] moveItemAtPath:path toPath:old
+                                                 error:nil];
+    }
+}
 static void bs_log_ns(NSString *msg) {
     /* formatter 常驻复用：长截图逐帧日志不再每行 alloc（CPU/内存 churn） */
     static NSDateFormatter *f = nil;
@@ -37,6 +48,8 @@ static void bs_log_ns(NSString *msg) {
     NSString *line = [NSString stringWithFormat:@"%@ %@\n",
                       [f stringFromDate:[NSDate date]], msg];
     NSString *path = bs_log_path();
+    static int log_counter = 0;
+    if ((++log_counter % 200) == 0) bs_log_rotate_if_needed(path);
     NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
     if (!fh) {
         [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -50,7 +63,8 @@ static void bs_log_ns(NSString *msg) {
 void bs_app_log(const uint8_t *utf8, size_t len) {
     NSString *s = [[NSString alloc] initWithBytes:utf8 length:len
                                          encoding:NSUTF8StringEncoding];
-    bs_log_ns(s ?: @"(bad utf8)");
+    /* 多线程（OCR 保温/识别/主线程）共写日志，串行化防交错 */
+    @synchronized ([NSObject class]) { bs_log_ns(s ?: @"(bad utf8)"); }
 }
 
 /* ================= 事件队列 ================= */
@@ -1250,7 +1264,7 @@ static void bs_build_panel(void) {
     name.font = [NSFont boldSystemFontOfSize:17];
     name.frame = NSMakeRect(pad + 46, headerY + 20, 150, 22);
     [content addSubview:name];
-    NSTextField *ver = [NSTextField labelWithString:@"0.3.6"];
+    NSTextField *ver = [NSTextField labelWithString:@"0.3.7"];
     ver.font = [NSFont systemFontOfSize:12];
     ver.textColor = [NSColor secondaryLabelColor];
     ver.frame = NSMakeRect(pad + 46, headerY + 2, 150, 16);
@@ -1370,7 +1384,7 @@ int bs_app_init(void) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         bs_log_ns([NSString stringWithFormat:
-            @"BloodSnap 0.3.6 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
+            @"BloodSnap 0.3.7 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
         bs_log_ns([NSString stringWithFormat:@"launch args=%@ pid=%d",
             [[NSProcessInfo processInfo].arguments
                 componentsJoinedByString:@" "],
@@ -2942,6 +2956,12 @@ static BOOL g_esc_prev_down = NO;
 static BOOL g_esc_handled = NO; /* 本次按下已处理，松开才清 */
 static BOOL g_esc_in_exit = NO;
 
+/* OCR 引擎自重启守卫：截图操作进行中不重启（贴图/面板不算） */
+bool bs_app_capture_active(void) {
+    return g_follow_active || g_long_running ||
+           bs_overlay_is_open() ||
+           (g_annotate && g_annotate.window.isVisible);
+}
 static BOOL bs_esc_any_state(void) {
     return g_follow_active || g_long_running ||
            bs_overlay_is_open() ||

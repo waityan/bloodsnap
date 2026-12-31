@@ -45,6 +45,7 @@ extern service App {
     fn debug_dump_enabled() -> bool = "bs_app_debug_dump_enabled"
     fn dump_frame(px: [u8], w: i32, h: i32, seq: i32, note: [u8]) = "bs_app_dump_frame"
     fn selftest_evidence(dir: [u8]) -> i32 = "bs_app_selftest_evidence"
+    fn ocr_host() -> i32 = "bsocr_host_main"
     fn is_zh() -> bool = "bs_app_is_zh"
 }
 
@@ -980,8 +981,11 @@ fn long_capture(display_id: u32, x: f64, y: f64, w: f64, h: f64,
 pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
     provide { App, Shim, capture.Capture, pin.Pin, annotate.Ann, bsocr.Native } {
         let args = std.os.args()
+        if args.len() > 0 && args[0] == "--ocr-host" {
+            return App.ocr_host().to_u8()
+        }
         if args.len() > 0 && args[0] == "--version" {
-            std.sys.Stdio.write_out("BloodSnap 0.3.5 (Blood 0.0.26)\n")?
+            std.sys.Stdio.write_out("BloodSnap 0.3.7 (Blood 0.0.26)\n")?
             return 0
         }
         let registered = App.init()
@@ -1117,7 +1121,11 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                         bsocr.recognize_image(buf)
                     } else { outcome }
                     if outcome.status != 0 {
-                        toast(t("OCR 识别失败（status=${outcome.status}）", "OCR failed (status=${outcome.status})"))
+                        if bsocr.restart_scheduled() {
+                            toast(t("OCR 引擎异常（${outcome.error}），正在自重启恢复，识别结果稍后自动复制", "OCR engine error (${outcome.error}); restarting to recover, result will be copied shortly"))
+                        } else {
+                            toast(t("OCR 识别失败（status=${outcome.status} ${outcome.error}，详情见日志）", "OCR failed (status=${outcome.status} ${outcome.error}; see log)"))
+                        }
                     } else if outcome.text.is_empty() {
                         // 空结果不碰剪贴板、不假装成功（同步 OCRSnap）
                         toast(t("未识别到文字，剪贴板保持不变", "No text found; clipboard unchanged"))

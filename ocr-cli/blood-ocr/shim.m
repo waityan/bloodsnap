@@ -47,7 +47,13 @@ static NSString *bsocr_recognize_single(CGImageRef image, double *avgConf) {
         [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
     NSError *error = nil;
     BOOL ok = [handler performRequests:@[request] error:&error];
-    if (!ok || error) return nil;
+    if (!ok || error) {
+        fprintf(stderr, "ocr vision error image=%zux%zu domain=%s code=%ld desc=%s\n",
+                CGImageGetWidth(image), CGImageGetHeight(image),
+                error.domain.UTF8String ?: "(null)", (long)error.code,
+                error.localizedDescription.UTF8String ?: "");
+        return nil;
+    }
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     double confSum = 0;
     for (VNRecognizedTextObservation *obs in request.results) {
