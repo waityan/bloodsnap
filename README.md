@@ -6,7 +6,7 @@ built as a deliberate field test: can Blood ship a real, daily-use desktop
 utility — small, native-feeling, iterated fast by an AI agent — today?
 
 **The headline number: the whole `.app` is about 0.8 MB** (868 KB
-installed at 0.3.10, the current version), menu-bar resident, no Dock
+installed at 0.3.11, the current version), menu-bar resident, no Dock
 icon, single instance.
 
 | Tool | Size | Scope |
@@ -72,9 +72,10 @@ else gets English. Force it with `BLOODSNAP_LANG=zh|en`.
   after capture, annotation defaults, OCR engine status, optional
   `bloodsnap://` URL actions (off by default).
 - **Esc exits** whatever capture operation is on top, in every state.
-- **Delayed capture (3 s)** — menu-bar menu item for shooting menu
+- **Delayed capture (3/5/10 s, remembered)** — menu-bar submenu for shooting menu
   dropdowns and system prompts that vanish the moment a capture is
-  triggered: a per-second countdown toast gives you time to open the
+  triggered: pick 3, 5 or 10 seconds (shared with System Capture,
+  also in Settings); a per-second countdown toast gives you time to open the
   menu, then the normal region overlay opens on a frozen frame taken
   at that moment, menu included. Esc (or triggering again) cancels.
   Also `bloodsnap://action/capture?delay=3` when URL actions are on.
@@ -284,7 +285,7 @@ ecosystem matures.
 
 用 [Blood](https://blood.dev) 写的 macOS 截图工具，AppKit /
 ScreenCaptureKit / Vision 走薄 ObjC shim。本仓库定位为 Blood 桌面工具
-实证案例：整个 `.app` 约 **0.8 MB**（0.3.10 现行版装完 868K），菜单栏
+实证案例：整个 `.app` 约 **0.8 MB**（0.3.11 现行版），菜单栏
 常驻、无 Dock 图标、单实例，五件功能全齐——框选/全屏/滚动截屏、
 OCR 取字、贴图、标注、自定义快捷键与设置。对照：PixPin 约 150MB
 dmg、装完约 280MB（竞品口径）；我们旧的单功能 OCRSnap 876K 只做 OCR。
@@ -324,8 +325,8 @@ dmg、装完约 280MB（竞品口径）；我们旧的单功能 OCRSnap 876K 只
 - **设置**：开机自启、保存目录、PNG/JPG、截图后默认动作、标注默认、
   OCR 引擎状态、可选 `bloodsnap://` URL 触发（默认关）。
 - **Esc 退出**当前最上层截图操作，全状态有效。
-- **延迟截图 3 秒**：菜单栏菜单项，专截一触发截图就消失的菜单下拉/
-  系统提示——倒计时 toast 每秒提示，期间打开要截的菜单，到点走正常
+- **延迟截图（3/5/10 秒，记住选择）**：菜单栏子菜单，专截一触发截图就消失的菜单下拉/
+  系统提示——与系统截图共用秒数（设置窗也可改），倒计时 toast 每秒提示，期间打开要截的菜单，到点走正常
   框选入口，冻结帧在那一刻抓、菜单进冻结帧。Esc 或再触发取消。
   URL 动作开启时也可用 `bloodsnap://action/capture?delay=3`。
 - **空闲内存回收**：空闲满 60 秒（`BLOODSNAP_IDLE_TRIM_S` 可调）
@@ -362,7 +363,7 @@ dmg、装完约 280MB（竞品口径）；我们旧的单功能 OCRSnap 876K 只
 
 - **菜单栏、通知横幅、Dock**：能截。抓屏过滤显式包含菜单栏
   （`includeMenuBar`）。
-- **菜单下拉 / 一触发就消失的系统提示**：用**延迟截图 3 秒**——
+- **菜单下拉 / 一触发就消失的系统提示**：用**延迟截图**——
   先启动倒计时，再打开菜单，到点冻结帧里就有菜单。
 - **管理员密码弹窗（SecurityAgent）**：本机（macOS 27）已实测
   能用**延迟截图**截到（2026-12-31）——先启动倒计时，再触发
@@ -376,7 +377,7 @@ dmg、装完约 280MB（竞品口径）；我们旧的单功能 OCRSnap 876K 只
 
 - **ScreenCaptureKit 路（默认）**：框选/全屏/OCR/滚动，带冻结帧、
   元素点选、贴边——这些只有这条路有，不全量替换。
-- **系统路（可选）**：菜单「系统截图（延迟 3 秒）」从 BloodSnap
+- **系统路（可选）**：菜单「系统截图」子菜单（3/5/10 秒）从 BloodSnap
   进程内调用系统 `screencapture`（借本 app 的屏幕录制授权），
   倒计时后全屏落临时文件，进标注窗二次处理（标注/脱敏/复制/
   保存/贴图）。密码弹窗请用上面的延迟 ScreenCaptureKit 路；

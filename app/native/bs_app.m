@@ -850,9 +850,11 @@ static BOOL bs_panel_is_visible(void);
 static void bs_hide_panel_if_shown(void);
 static NSMenu *g_status_menu = nil;
 static BOOL g_menu_open = NO; /* 菜单打开时 Esc 归菜单，中央出口不抢 */
+static void bs_refresh_menu_titles(void);
 static void bs_show_status_menu(void) {
     if (!g_status_menu || !g_status_item) return;
     NSButton *btn = g_status_item.button;
+    bs_refresh_menu_titles();
     bs_log_ns(@"status menu shown");
     [g_status_menu popUpMenuPositioningItem:nil
         atLocation:NSMakePoint(0, btn.bounds.size.height + 2)
@@ -866,8 +868,15 @@ static void bs_show_status_menu(void) {
 - (void)menuAction:(NSMenuItem *)sender {
     int tag = (int)sender.tag;
     if (tag == 9) { bs_show_panel(); return; }
-    if (tag == 10) { bs_delayed_capture_start(3, "menu", 0); return; }
-    if (tag == 11) { bs_delayed_capture_start(3, "menu", 1); return; }
+    if (tag >= 100 && tag < 200) {
+        /* 延迟子菜单：tag=100+kind*20+seconds，点选记住并开始 */
+        int kind = (tag - 100) / 20;
+        int seconds = (tag - 100) % 20;
+        bs_delay_seconds_set(seconds);
+        bs_refresh_menu_titles();
+        bs_delayed_capture_start(seconds, "menu", kind);
+        return;
+    }
     if (tag >= 0 && tag < BS_ACTION_COUNT) {
         bs_dispatch_action(tag, "menu", 5);
         return;
@@ -1246,6 +1255,9 @@ static void bs_handle_url(NSURL *u) {
 @end
 static BSAppDelegate *g_app_delegate = nil;
 static NSMutableArray<NSMenuItem *> *g_action_items = nil;
+static NSMenuItem *g_delay_parent = nil;   /* 延迟截图父项（标题带当前秒数） */
+static NSMenuItem *g_system_parent = nil;  /* 系统截图父项 */
+static NSMutableArray<NSMenuItem *> *g_delay_items = nil; /* 两子菜单共 6 项 */
 
 static void bs_refresh_menu_titles(void) {
     for (int i = 0; i < BS_ACTION_COUNT && i < (int)g_action_items.count; i++) {
@@ -1256,6 +1268,17 @@ static void bs_refresh_menu_titles(void) {
         g_action_items[i].title = [NSString stringWithFormat:@"%@  %@",
             name, [NSString stringWithUTF8String:disp]];
     }
+    int delay = bs_delay_seconds();
+    if (g_delay_parent)
+        g_delay_parent.title = [NSString stringWithFormat:
+            BS_L(@"延迟截图（%d 秒）", @"Delayed Capture (%ds)"), delay];
+    if (g_system_parent)
+        g_system_parent.title = [NSString stringWithFormat:
+            BS_L(@"系统截图（延迟 %d 秒）", @"System Capture (%ds)"),
+            delay];
+    for (NSMenuItem *item in g_delay_items)
+        item.state = ((item.tag - 100) % 20 == delay)
+            ? NSControlStateValueOn : NSControlStateValueOff;
 }
 static void bs_panel_refresh_titles(void);
 static void bs_on_hotkey_change(const BSHotkeyTable *table, void *ctx) {
@@ -1325,21 +1348,30 @@ static void bs_build_menu(void) {
         [menu addItem:item];
         [g_action_items addObject:item];
     }
-    /* 延迟截图：截菜单下拉/系统提示用（触发即关菜单的解法） */
-    NSMenuItem *delayItem = [[NSMenuItem alloc]
-        initWithTitle:BS_L(@"延迟截图 3 秒", @"Delayed Capture (3s)")
-               action:@selector(menuAction:) keyEquivalent:@""];
-    delayItem.target = g_menu_target;
-    delayItem.tag = 10;
-    [menu addItem:delayItem];
-    /* 系统截图：screencapture 全屏 -> 标注窗二次处理（可选路） */
-    NSMenuItem *sysItem = [[NSMenuItem alloc]
-        initWithTitle:BS_L(@"系统截图（延迟 3 秒）",
-                           @"System Capture (3s)")
-               action:@selector(menuAction:) keyEquivalent:@""];
-    sysItem.target = g_menu_target;
-    sysItem.tag = 11;
-    [menu addItem:sysItem];
+    /* 延迟截图/系统截图：子菜单选 3/5/10 秒（共用 delay_seconds，
+       记住上次选择，当前项打勾；点选即开始倒计时） */
+    g_delay_items = [NSMutableArray array];
+    for (int kind = 0; kind < 2; kind++) {
+        NSMenuItem *parent = [[NSMenuItem alloc]
+            initWithTitle:@"" action:nil keyEquivalent:@""];
+        NSMenu *sub = [[NSMenu alloc] init];
+        int opts[3] = {3, 5, 10};
+        for (int i = 0; i < 3; i++) {
+            NSMenuItem *item = [[NSMenuItem alloc]
+                initWithTitle:[NSString stringWithFormat:
+                    BS_L(@"%d 秒", @"%ds"), opts[i]]
+                       action:@selector(menuAction:)
+                keyEquivalent:@""];
+            item.target = g_menu_target;
+            item.tag = 100 + kind * 20 + opts[i];
+            [sub addItem:item];
+            [g_delay_items addObject:item];
+        }
+        parent.submenu = sub;
+        [menu addItem:parent];
+        if (kind == 0) g_delay_parent = parent;
+        else g_system_parent = parent;
+    }
     [menu addItem:[NSMenuItem separatorItem]];
     struct { NSString *title; int tag; } extra[] = {
         {BS_L(@"打开操作面板", @"Open Panel"), 9},
@@ -1506,7 +1538,7 @@ static void bs_build_panel(void) {
     name.font = [NSFont boldSystemFontOfSize:17];
     name.frame = NSMakeRect(pad + 46, headerY + 20, 150, 22);
     [content addSubview:name];
-    NSTextField *ver = [NSTextField labelWithString:@"0.3.10"];
+    NSTextField *ver = [NSTextField labelWithString:@"0.3.11"];
     ver.font = [NSFont systemFontOfSize:12];
     ver.textColor = [NSColor secondaryLabelColor];
     ver.frame = NSMakeRect(pad + 46, headerY + 2, 150, 16);
@@ -1626,7 +1658,7 @@ int bs_app_init(void) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         bs_log_ns([NSString stringWithFormat:
-            @"BloodSnap 0.3.10 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
+            @"BloodSnap 0.3.11 lang=%@", bs_lang_is_zh() ? @"zh" : @"en"]);
         bs_log_ns([NSString stringWithFormat:@"launch args=%@ pid=%d",
             [[NSProcessInfo processInfo].arguments
                 componentsJoinedByString:@" "],

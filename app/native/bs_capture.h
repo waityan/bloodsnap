@@ -168,6 +168,9 @@ bool bs_url_actions_set_enabled(bool enabled);
    annotate_color_index 0..9 / annotate_width_index 0..4 /
    annotate_filled 布尔（标注窗打开时初始化）。 */
 int bs_default_overlay_action(void); /* BS_OVERLAY_COPY/SAVE/PIN */
+/* 延迟截图秒数（config delay_seconds，3|5|10，默认 3；延迟/系统截图共用） */
+int bs_delay_seconds(void);
+bool bs_delay_seconds_set(int seconds);
 void bs_annotate_defaults(int *color_index, int *width_index, bool *filled);
 /* 自验：把 PNG 字节按指定格式写进 dir 并核文件头（jpg=FFD8）。 */
 bool bs_save_selftest_format(const uint8_t *png, size_t png_len,

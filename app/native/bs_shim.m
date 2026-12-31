@@ -293,6 +293,18 @@ int bs_default_overlay_action(void) {
     }
     return BS_OVERLAY_COPY;
 }
+int bs_delay_seconds(void) {
+    id v = bs_config_dict()[@"delay_seconds"];
+    if ([v isKindOfClass:[NSNumber class]]) {
+        int s = [(NSNumber *)v intValue];
+        if (s == 3 || s == 5 || s == 10) return s;
+    }
+    return 3;
+}
+bool bs_delay_seconds_set(int seconds) {
+    if (seconds != 3 && seconds != 5 && seconds != 10) return false;
+    return bs_config_set(@"delay_seconds", @(seconds));
+}
 void bs_annotate_defaults(int *color_index, int *width_index, bool *filled) {
     NSDictionary *d = bs_config_dict();
     int ci = 0, wi = 1; bool f = false;
@@ -1995,6 +2007,7 @@ static void bs_settings_destroy(void);
 @property (nonatomic, strong) NSMutableArray<NSTextField *> *statuses;
 @property (nonatomic, strong) NSMutableArray<NSButton *> *formatButtons;
 @property (nonatomic, strong) NSMutableArray<NSButton *> *defaultButtons;
+@property (nonatomic, strong) NSMutableArray<NSButton *> *delayButtons;
 @property (nonatomic, strong) NSMutableArray<NSButton *> *colorButtons;
 @property (nonatomic, strong) NSMutableArray<NSButton *> *widthButtons;
 @property (nonatomic, strong) NSMutableArray<NSButton *> *fillButtons;
@@ -2193,6 +2206,13 @@ static void bs_settings_destroy(void);
         @"default_action set %@ ok=%d via settings", v, ok]);
     [self refreshGeneral];
 }
+- (void)pickDelay:(NSButton *)sender {
+    BOOL ok = bs_delay_seconds_set((int)sender.tag);
+    bs_settings_log([NSString stringWithFormat:
+        @"delay_seconds set %ld ok=%d via settings",
+        (long)sender.tag, ok]);
+    [self refreshGeneral];
+}
 - (void)pickAnnotateColor:(NSButton *)sender {
     BOOL ok = bs_config_set(@"annotate_color_index", @(sender.tag));
     bs_settings_log([NSString stringWithFormat:
@@ -2287,6 +2307,10 @@ static void bs_settings_destroy(void);
     for (NSButton *b in self.defaultButtons)
         b.state = (b.tag == defIdx) ? NSControlStateValueOn
                                     : NSControlStateValueOff;
+    int delay = bs_delay_seconds();
+    for (NSButton *b in self.delayButtons)
+        b.state = (b.tag == delay) ? NSControlStateValueOn
+                                   : NSControlStateValueOff;
 }
 - (void)refreshAnnotate {
     int ci = 0, wi = 1; bool filled = false;
@@ -2459,7 +2483,7 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
         bs_esc_state_changed();
         return;
     }
-    CGFloat width = 560, docH = 1330;
+    CGFloat width = 560, docH = 1370;
     NSWindow *window = [[BSSettingsEscWindow alloc]
         initWithContentRect:NSMakeRect(0, 0, width, 760)
                   styleMask:NSWindowStyleMaskTitled |
@@ -2608,6 +2632,17 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
     defNote.lineBreakMode = NSLineBreakByWordWrapping;
     [content addSubview:defNote];
     y -= 24;
+    y -= 16;
+    bs_settings_label(BS_L(@"延迟截图秒数", @"Capture Delay"),
+                      20, y + 4, 170, content);
+    c.delayButtons = [NSMutableArray array];
+    int delayOpts[3] = {3, 5, 10};
+    for (int i = 0; i < 3; i++)
+        [c.delayButtons addObject:bs_settings_choice(
+            [NSString stringWithFormat:BS_L(@"%d 秒", @"%ds"),
+                                       delayOpts[i]],
+            198 + i * 92, y, 84, delayOpts[i],
+            @selector(pickDelay:), c, content)];
 
     /* 3 标注 */
     y -= 44;
@@ -2725,7 +2760,7 @@ void bs_show_hotkey_settings(BSHotkeyTable *table, BSHotkeyCallback hotkey_cb,
     y -= 52;
     bs_settings_label(BS_L(@"关于", @"About"), 20, y + 4, 170, content);
     NSTextField *about = bs_settings_label(
-        BS_L(@"BloodSnap 0.3.10 小截图工具", @"BloodSnap 0.3.10 screenshot tool"),
+        BS_L(@"BloodSnap 0.3.11 小截图工具", @"BloodSnap 0.3.11 screenshot tool"),
         198, y + 4, width - 218, content);
     about.font = [NSFont systemFontOfSize:13];
     y -= 36;
